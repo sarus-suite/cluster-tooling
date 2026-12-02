@@ -90,6 +90,10 @@ impl Fixture {
         );
     }
 
+    fn select_podman_source(&self, source: &str) {
+        fs::write(self.root().join("podman-source"), source).unwrap();
+    }
+
     fn resolved(&self) -> String {
         format!(
             "registry.example/image@{}",
@@ -167,6 +171,141 @@ fn pull_refreshes_the_authoritative_store_before_migrating_the_resolved_digest()
         .find(|entry| entry["tool"] == "parallax" && args(entry).contains(&"--migrate"))
         .unwrap();
     assert_eq!(args(migration).last(), Some(&selected.as_str()));
+}
+
+#[test]
+fn import_refreshes_a_podman_image_before_provisioning_it() {
+    let fixture = Fixture::new();
+
+    for revision in ["first", "second"] {
+        fixture.select_image(revision);
+        fixture.reset_calls();
+
+        let selected = fixture
+            .service()
+            .import_image(SOURCE, &fixture.workspace())
+            .unwrap();
+        let resolved = fixture.resolved();
+
+        assert_eq!(selected.as_str(), resolved);
+        assert_eq!(
+            fixture
+                .store()
+                .resolve(&ImageSelector::new(SOURCE).unwrap())
+                .unwrap(),
+            Some(resolved.clone())
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root().join("migrated")).unwrap(),
+            resolved
+        );
+
+        let calls = fixture.calls();
+        assert!(!calls.iter().any(|entry| {
+            args(entry)
+                .iter()
+                .any(|argument| argument.starts_with("docker://"))
+        }));
+        let inspect = calls
+            .iter()
+            .find(|entry| entry["tool"] == "podman" && args(entry).contains(&"inspect"))
+            .unwrap();
+        assert!(!args(inspect).contains(&"--root"));
+        let import = calls
+            .iter()
+            .find(|entry| {
+                entry["tool"] == "skopeo"
+                    && args(entry)
+                        .contains(&format!("containers-storage:{}", "b".repeat(64)).as_str())
+            })
+            .unwrap();
+        assert!(
+            !args(import)
+                .iter()
+                .any(|argument| argument.contains("[overlay@"))
+        );
+        let export = calls
+            .iter()
+            .find(|entry| {
+                entry["tool"] == "skopeo"
+                    && args(entry)
+                        .iter()
+                        .any(|argument| argument.starts_with("containers-storage:[overlay@"))
+            })
+            .unwrap();
+        assert_ne!(args(import), args(export));
+    }
+}
+
+#[test]
+fn podman_digest_import_uses_the_committed_representation() {
+    let fixture = Fixture::new();
+    let source = format!("registry.example/image@sha256:{}", "c".repeat(64));
+    fixture.select_podman_source(&source);
+
+    let selected = fixture
+        .service()
+        .import_image(&source, &fixture.workspace())
+        .unwrap();
+
+    assert_eq!(selected.as_str(), fixture.resolved());
+    let committed =
+        ImageSelector::new(format!("registry.example/image:{}", "c".repeat(12))).unwrap();
+    assert_eq!(
+        fixture.store().resolve(&committed).unwrap(),
+        Some(fixture.resolved())
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("migrated")).unwrap(),
+        fixture.resolved()
+    );
+}
+
+#[test]
+fn podman_import_failure_stops_before_export_and_migration() {
+    let fixture = Fixture::new();
+    fixture.fail_at("import");
+
+    let error = fixture
+        .service()
+        .import_image(SOURCE, &fixture.workspace())
+        .unwrap_err();
+
+    assert!(error.to_string().contains("import diagnostic"));
+    assert!(!fixture.root().join("export-storage").exists());
+    assert!(
+        !fixture
+            .calls()
+            .iter()
+            .any(|entry| entry["tool"] == "parallax")
+    );
+}
+
+#[test]
+fn imported_job_staging_is_cleaned_after_success_and_failure() {
+    for failure in [None, Some("migrate")] {
+        let fixture = Fixture::new();
+        if let Some(stage) = failure {
+            fixture.fail_at(stage);
+        }
+
+        let result = fixture.service().import_image(SOURCE, &fixture.workspace());
+
+        assert_eq!(result.is_err(), failure.is_some());
+        assert!(
+            fixture
+                .calls()
+                .iter()
+                .any(|entry| { entry["tool"] == "podman" && args(entry).contains(&"rmi") })
+        );
+        assert_eq!(
+            fixture
+                .store()
+                .resolve(&ImageSelector::new(SOURCE).unwrap())
+                .unwrap(),
+            Some(fixture.resolved())
+        );
+    }
 }
 
 #[test]

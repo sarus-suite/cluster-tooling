@@ -66,6 +66,12 @@ def fail(stage):
 
 
 reference = os.getenv("EXPECTED_REFERENCE", "registry.example/image@" + (directory / "root").read_text())
+podman_source_path = directory / "podman-source"
+podman_source = os.getenv(
+    "PODMAN_SOURCE",
+    podman_source_path.read_text() if podman_source_path.exists() else "registry.example/image:release",
+)
+podman_id = "b" * 64
 if tool == "hook":
     fail("hook")
     store = pathlib.Path(arguments[0])
@@ -78,7 +84,9 @@ elif tool == "skopeo":
         fail("inspect")
         sys.stdout.buffer.write((directory / "manifest").read_bytes())
     elif arguments[0] == "copy":
-        assert "--preserve-digests" in arguments
+        importing = arguments[-2].startswith("containers-storage:")
+        if not importing:
+            assert "--preserve-digests" in arguments
         assert "--all" not in arguments and "--format" not in arguments
         if arguments[-1].startswith("containers-storage:"):
             specifier, image = arguments[-1].removeprefix("containers-storage:[overlay@").split("]", 1)
@@ -92,7 +100,7 @@ elif tool == "skopeo":
                 "graphroot": graphroot, "runroot": runroot,
             }))
             layer = pathlib.Path(graphroot) / "overlay" / "layer" / "diff"
-            layer.mkdir(parents=True)
+            layer.mkdir(parents=True, exist_ok=True)
             (layer / "file").write_text("exported layer")
             layer.chmod(0o555)
             fail("export")
@@ -102,8 +110,13 @@ elif tool == "skopeo":
             assert root["digest"] == reference.split("@")[1]
             (directory / "exported").write_text(reference)
         else:
-            fail("pull")
-            assert arguments[-2] == "docker://" + reference
+            if importing:
+                fail("import")
+                selected_source = podman_source if "@" in podman_source else podman_id
+                assert arguments[-2] == "containers-storage:" + selected_source
+            else:
+                fail("pull")
+                assert arguments[-2] == "docker://" + reference
             layout = pathlib.Path(arguments[-1][len("oci:"):])
             producer = directory / "producer"
             for name in ["oci-layout", "index.json"]:
@@ -152,6 +165,9 @@ elif tool == "podman":
         sys.exit(int(os.getenv("WORKLOAD_EXIT_CODE", "0")))
     elif "container" in arguments:
         assert "exists" in arguments or "cleanup" in arguments
+    elif "inspect" in arguments:
+        assert arguments == ["image", "inspect", "--format", "{{.Id}}", "--", podman_source]
+        print(podman_id)
     elif "info" in arguments:
         fail("graphroot")
         print(directory / "graphroot")

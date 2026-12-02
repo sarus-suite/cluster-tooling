@@ -614,3 +614,26 @@ fn migration_error_retains_cleanup_failure_diagnostic() {
         ))
         .stderr(predicate::str::contains("cleanup diagnostic"));
 }
+
+#[test]
+fn podman_pull_uses_the_configured_containers_storage() {
+    let fixture = Fixture::new();
+
+    fixture
+        .command()
+        .args(["pull", &format!("podman:{SOURCE}")])
+        .assert()
+        .success();
+
+    let expected_source = format!("containers-storage:{}", "b".repeat(64));
+    let calls = fixture.calls();
+    let import = calls
+        .iter()
+        .find(|entry| entry["tool"] == "skopeo" && args(entry).contains(&expected_source.as_str()))
+        .expect("sarusctl should import the image from Podman storage");
+
+    assert_eq!(
+        import["storage"],
+        fixture.root().join("storage.conf").to_str().unwrap()
+    );
+}

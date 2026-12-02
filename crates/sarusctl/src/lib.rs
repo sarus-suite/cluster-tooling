@@ -197,6 +197,13 @@ pub trait ImageServiceOps {
         temporary_directory: &Path,
         verbose: bool,
     ) -> Result<ImageSelector, AppError>;
+    fn import_image(
+        &self,
+        config: &Config,
+        image: &str,
+        temporary_directory: &Path,
+        verbose: bool,
+    ) -> Result<ImageSelector, AppError>;
     fn list_images(&self, config: &Config) -> Result<ListReport, AppError>;
     fn remove_image(&self, config: &Config, image: &str) -> Result<RemoveReport, AppError>;
 }
@@ -227,6 +234,19 @@ impl ImageServiceOps for RealImageServiceOps {
         ImageService::new(config)
             .map(|service| service.with_streaming_output(verbose))
             .and_then(|service| service.pull_image(image, temporary_directory))
+            .map_err(|error| image_provision_error(image, error))
+    }
+
+    fn import_image(
+        &self,
+        config: &Config,
+        image: &str,
+        temporary_directory: &Path,
+        verbose: bool,
+    ) -> Result<ImageSelector, AppError> {
+        ImageService::new(config)
+            .map(|service| service.with_streaming_output(verbose))
+            .and_then(|service| service.import_image(image, temporary_directory))
             .map_err(|error| image_provision_error(image, error))
     }
 
@@ -875,12 +895,38 @@ fn images_command(
     Ok(output)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PullSource {
+    Registry(ImageSelector),
+    Podman(ImageSelector),
+}
+
+impl PullSource {
+    fn parse(reference: &str) -> Result<Self, AppError> {
+        let (reference, podman) = match reference.strip_prefix("podman:") {
+            Some(reference) => (reference, true),
+            None => (reference, false),
+        };
+        let selector = ImageSelector::new(reference).map_err(|error| {
+            AppError::UnsupportedInput(format!(
+                "Error constructing selector for image {reference}: {error}"
+            ))
+        })?;
+        Ok(if podman {
+            Self::Podman(selector)
+        } else {
+            Self::Registry(selector)
+        })
+    }
+}
+
 fn pull_command(
     image: &str,
     config: &Config,
     deps: &AppDeps<'_>,
     options: &ExecOptions,
 ) -> Result<AppOutput, AppError> {
+    let source = PullSource::parse(image)?;
     let user = deps.user.current_user()?;
     let (roots_base, _) = create_runtime_instance(user.uid)?;
     let podman_ctx = PodmanCtx {
@@ -891,10 +937,19 @@ fn pull_command(
     print_progress_message(&format!(
         "Refreshing {image} and making it available to Parallax..."
     ));
-    let result = deps
-        .image_service
-        .pull_image(config, image, &roots_base, options.verbose)
-        .map(|_| AppOutput::success(""));
+    let result = match source {
+        PullSource::Registry(reference) => {
+            deps.image_service
+                .pull_image(config, reference.as_str(), &roots_base, options.verbose)
+        }
+        PullSource::Podman(reference) => deps.image_service.import_image(
+            config,
+            reference.as_str(),
+            &roots_base,
+            options.verbose,
+        ),
+    }
+    .map(|_| AppOutput::success(""));
     let warning = cleanup_podman_rootdirs(&roots_base, &podman_ctx, deps.runtime);
     match (result, warning) {
         (Ok(mut output), Some(warning)) => {
@@ -2088,6 +2143,27 @@ spec:
                 .map_err(|error| AppError::Runtime(error.to_string()))
         }
 
+        fn import_image(
+            &self,
+            config: &Config,
+            image: &str,
+            temporary_directory: &Path,
+            verbose: bool,
+        ) -> Result<ImageSelector, AppError> {
+            hpc_image_store::ImageSelector::new(image).map_err(|error| {
+                AppError::UnsupportedInput(format!(
+                    "Error constructing selector for image {image}: {error}"
+                ))
+            })?;
+            self.provision_verbose.borrow_mut().push(verbose);
+            self.record("import", Path::new(&config.hpc_image_store), &image)?;
+            self.paths
+                .borrow_mut()
+                .push(temporary_directory.to_path_buf());
+            ImageSelector::new(self.provisioned_reference(image))
+                .map_err(|error| AppError::Runtime(error.to_string()))
+        }
+
         fn remove_image(&self, config: &Config, image: &str) -> Result<RemoveReport, AppError> {
             let image = hpc_image_store::LocalRef::new(image).map_err(|error| {
                 AppError::UnsupportedInput(format!(
@@ -2230,6 +2306,67 @@ spec:
     }
 
     #[test]
+    fn podman_pull_delegates_import_without_the_transport_prefix() {
+        let raster = FakeRasterOps::new(sample_config());
+        let runtime = FakeContainerRuntime::new();
+        let store = FakeHpcStore::new(&runtime);
+        let user = FakeUserContext {
+            user: CurrentUser { uid: 1, gid: 1 },
+        };
+
+        let output = execute_command_with_options(
+            CommandSpec::Pull {
+                image: "podman:registry.example/alpine:3.22".into(),
+            },
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &user)
+            },
+            ExecOptions {
+                verbose: true,
+                ..ExecOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(output, AppOutput::success(""));
+        assert_eq!(
+            runtime.calls(),
+            vec!["hpc_import:registry.example/alpine:3.22"]
+        );
+        assert_eq!(*store.provision_verbose.borrow(), vec![true]);
+    }
+
+    #[test]
+    fn pull_source_selects_transport_and_validates_payload() {
+        for image in [
+            "alpine:3.22",
+            "oci:latest",
+            "registry.example:5000/tool:release",
+        ] {
+            assert_eq!(
+                PullSource::parse(image).unwrap(),
+                PullSource::Registry(ImageSelector::new(image).unwrap())
+            );
+            assert_eq!(
+                PullSource::parse(&format!("podman:{image}")).unwrap(),
+                PullSource::Podman(ImageSelector::new(image).unwrap())
+            );
+        }
+        let digest = format!("localhost/tool@sha256:{}", "a".repeat(64));
+        assert_eq!(
+            PullSource::parse(&format!("podman:{digest}")).unwrap(),
+            PullSource::Podman(ImageSelector::new(&digest).unwrap())
+        );
+        for image in ["podman:", "podman:alpine", "podman://alpine:3.22"] {
+            assert!(matches!(
+                PullSource::parse(image),
+                Err(AppError::UnsupportedInput(_))
+            ));
+        }
+    }
+
+    #[test]
     fn pull_returns_refresh_failure_without_reimplementing_its_stages() {
         let raster = FakeRasterOps::new(sample_config());
         let runtime = FakeContainerRuntime::new();
@@ -2258,7 +2395,14 @@ spec:
 
     #[test]
     fn pull_rejects_invalid_input_before_setup_or_transfers() {
-        for image in ["alpine", "docker://alpine:3.22", "alpine@sha256:abc"] {
+        for image in [
+            "alpine",
+            "docker://alpine:3.22",
+            "alpine@sha256:abc",
+            "podman:",
+            "podman:alpine",
+            "podman://alpine:3.22",
+        ] {
             let temp = tempdir().unwrap();
             let mut config = sample_config();
             let parallax = temp.path().join("parallax");

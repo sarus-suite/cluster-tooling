@@ -1,8 +1,9 @@
-//! High-level provisioning from a registry reference into the Parallax runtime store.
+//! High-level provisioning from registries or local Podman storage into the Parallax runtime
+//! store.
 
 use crate::{
-    Error, ImageSelector, ListReport, LocalRef, OverlayStorage, PullContext, PullOptions,
-    RemoveReport, Store, StoreConfig, TransferContext,
+    Error, ImageSelector, ImportOptions, ListReport, LocalRef, OverlayStorage, PullContext,
+    PullOptions, RemoveReport, Store, StoreConfig, TransferContext,
 };
 use raster::{Config, hook_run};
 use sarus_suite_podman_driver::{self as podman_driver, PodmanCtx};
@@ -101,6 +102,16 @@ impl<'a> ImageService<'a> {
         self.provision_image(reference, temporary_directory, Acquisition::Refresh)
     }
 
+    /// Import an image from the caller's Podman storage, make it available to Parallax, and
+    /// return its resolved selector.
+    pub fn import_image(
+        &self,
+        reference: &str,
+        temporary_directory: &Path,
+    ) -> ProvisionResult<ImageSelector> {
+        self.provision_image(reference, temporary_directory, Acquisition::Import)
+    }
+
     /// Ensure that the configured Parallax runtime store is ready for use.
     pub fn prepare_runtime_store(&self) -> ProvisionResult<()> {
         if self.inspect_parallax_store()? == StoreState::Ready {
@@ -159,6 +170,7 @@ impl<'a> ImageService<'a> {
         let digest_reference = match acquisition {
             Acquisition::CachedOrPull => self.resolve_or_pull(&selector)?,
             Acquisition::Refresh => self.pull(&selector, true)?,
+            Acquisition::Import => self.import_from_podman(&selector)?,
         };
         let parallax_context = self.parallax_context(temporary_directory);
         let parallax_path = PathBuf::from(&self.config.parallax_path);
@@ -232,6 +244,29 @@ impl<'a> ImageService<'a> {
                 .ok_or_else(|| Error::DigestMissing(selector.clone()).into()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn import_from_podman(&self, selector: &ImageSelector) -> ProvisionResult<String> {
+        let context = TransferContext {
+            podman: PathBuf::from(&self.config.podman_path),
+            skopeo: PathBuf::from(&self.config.skopeo_path),
+            platform: None,
+            storage: None,
+        };
+        let report = self.store.import(
+            selector,
+            None,
+            &context,
+            &ImportOptions {
+                replace: true,
+                ..ImportOptions::default()
+            },
+        )?;
+        Ok(format!(
+            "{}@{}",
+            report.local_ref.name(),
+            report.stored_root
+        ))
     }
 
     fn export_to_job_storage(
@@ -426,6 +461,7 @@ impl<'a> ImageService<'a> {
 enum Acquisition {
     CachedOrPull,
     Refresh,
+    Import,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
