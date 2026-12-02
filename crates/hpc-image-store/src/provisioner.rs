@@ -9,9 +9,12 @@ use raster::{Config, hook_run};
 use sarus_suite_podman_driver::{self as podman_driver, PodmanCtx};
 use std::{
     ffi::OsString,
-    fs::{File, OpenOptions},
+    fs::{DirBuilder, File, OpenOptions},
     io,
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     str,
 };
@@ -519,6 +522,37 @@ struct ProvisionLock {
 
 impl ProvisionLock {
     fn acquire(path: &Path) -> ProvisionResult<Self> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| ProvisionError::InvalidLockPath {
+                store_root: path.to_owned(),
+            })?;
+        match DirBuilder::new().mode(0o700).create(parent) {
+            Ok(()) => {}
+            Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+                let metadata =
+                    std::fs::symlink_metadata(parent).map_err(|source| ProvisionError::Io {
+                        operation: "inspect provisioner lock parent",
+                        path: parent.to_owned(),
+                        source,
+                    })?;
+                if !metadata.is_dir() {
+                    return Err(ProvisionError::InvalidStoreLocation {
+                        kind: "HPC image-store parent",
+                        path: parent.to_owned(),
+                        reason: "location exists but is not a directory",
+                    });
+                }
+            }
+            Err(source) => {
+                return Err(ProvisionError::Io {
+                    operation: "create provisioner lock parent",
+                    path: parent.to_owned(),
+                    source,
+                });
+            }
+        }
+
         let lock_file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -617,6 +651,38 @@ mod tests {
     }
 
     #[test]
+    fn provision_lock_does_not_create_missing_ancestors() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing");
+        let lock = missing.join("images/store.provision.lock");
+
+        let error = ProvisionLock::acquire(&lock).unwrap_err();
+
+        assert!(matches!(error, ProvisionError::Io { .. }));
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn provision_lock_rejects_symlink_parent() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let parent = directory.path().join("images");
+        symlink(&target, &parent).unwrap();
+
+        let error = ProvisionLock::acquire(&parent.join("store.provision.lock")).unwrap_err();
+
+        assert!(matches!(
+            error,
+            ProvisionError::InvalidStoreLocation {
+                kind: "HPC image-store parent",
+                ..
+            }
+        ));
+        assert!(std::fs::read_dir(target).unwrap().next().is_none());
+    }
+
+    #[test]
     fn provision_lock_rejects_symlink_redirection() {
         let directory = tempfile::tempdir().unwrap();
         let target = directory.path().join("target");
@@ -695,6 +761,8 @@ mod tests {
     fn preparing_runtime_store_does_not_initialize_authoritative_store() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = provisioner_config(directory.path());
+        let hpc_parent = directory.path().join("images");
+        config.hpc_image_store = hpc_parent.join("store").display().to_string();
         let hook = directory.path().join("create-parallax");
         write_hook(&hook, "mkdir -p \"$1\"");
         config.hooks.parallax_imagestore_create = hook.display().to_string();
@@ -702,6 +770,10 @@ mod tests {
         let provisioner = ImageService::new(&config).unwrap();
         provisioner.prepare_runtime_store().unwrap();
 
+        assert_eq!(
+            std::fs::metadata(hpc_parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         assert!(Path::new(&config.parallax_imagestore).is_dir());
         assert!(matches!(
             provisioner.store.require_initialized(),
