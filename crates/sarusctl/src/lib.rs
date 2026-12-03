@@ -1020,11 +1020,11 @@ fn run_edf_command(
 ) -> Result<AppOutput, AppError> {
     let user = deps.user.current_user()?;
     let (run_ctx, roots_base, run_id) = build_run_ctx(config, &user)?;
-    let resolved = ensure_run_image(&edf.image, &roots_base, config, deps, options)
+    let image_digest = ensure_run_image(&edf.image, &roots_base, config, deps, options)
         .map_err(|error| cleanup_preparation_error(error, &roots_base, &run_ctx, deps.runtime))?;
     let mut output = AppOutput::success("");
     let mut edf = edf.clone();
-    edf.image = resolved.to_string();
+    edf.image = image_digest.to_string();
 
     let container_name = format!("sarusctl-{}", &run_id.simple().to_string()[..12]);
     let c_ctx = ContainerCtx {
