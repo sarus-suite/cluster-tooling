@@ -65,7 +65,13 @@ def fail(stage):
         sys.exit(19)
 
 
-reference = os.getenv("EXPECTED_REFERENCE", "registry.example/image@" + (directory / "root").read_text())
+expected_reference_path = directory / "expected-reference"
+reference = os.getenv(
+    "EXPECTED_REFERENCE",
+    expected_reference_path.read_text()
+    if expected_reference_path.exists()
+    else "registry.example/image@" + (directory / "root").read_text(),
+)
 podman_source_path = directory / "podman-source"
 podman_source = os.getenv(
     "PODMAN_SOURCE",

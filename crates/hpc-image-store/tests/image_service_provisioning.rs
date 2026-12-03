@@ -101,6 +101,15 @@ impl Fixture {
         )
     }
 
+    fn expect_resolved_repository(&self, repository: &str) -> String {
+        let resolved = format!(
+            "{repository}@{}",
+            fs::read_to_string(self.root().join("root")).unwrap()
+        );
+        fs::write(self.root().join("expected-reference"), &resolved).unwrap();
+        resolved
+    }
+
     fn calls(&self) -> Vec<Value> {
         fs::read_to_string(self.root().join("calls"))
             .unwrap_or_default()
@@ -171,6 +180,54 @@ fn pull_refreshes_the_authoritative_store_before_migrating_the_resolved_digest()
         .find(|entry| entry["tool"] == "parallax" && args(entry).contains(&"--migrate"))
         .unwrap();
     assert_eq!(args(migration).last(), Some(&selected.as_str()));
+}
+
+#[test]
+fn provisioning_normalizes_a_short_name_before_store_lookup_and_pull() {
+    let fixture = Fixture::new();
+    let canonical = "docker.io/library/alpine:latest";
+    let resolved = fixture.expect_resolved_repository("docker.io/library/alpine");
+
+    let selected = fixture
+        .service()
+        .ensure_image("alpine", &fixture.workspace())
+        .unwrap();
+
+    assert_eq!(selected.as_str(), resolved);
+    assert_eq!(
+        fixture
+            .store()
+            .resolve(&ImageSelector::new(canonical).unwrap())
+            .unwrap(),
+        Some(resolved.clone())
+    );
+    assert_eq!(
+        fixture
+            .store()
+            .resolve(&ImageSelector::new("alpine:latest").unwrap())
+            .unwrap(),
+        None
+    );
+    let calls = fixture.calls();
+    assert!(calls.iter().any(|entry| {
+        entry["tool"] == "skopeo"
+            && args(entry)
+                .iter()
+                .any(|argument| *argument == format!("docker://{canonical}"))
+    }));
+
+    fixture.reset_calls();
+    let cached = fixture
+        .service()
+        .ensure_image("alpine", &fixture.workspace())
+        .unwrap();
+    assert_eq!(cached.as_str(), resolved);
+    assert!(
+        !fixture
+            .calls()
+            .iter()
+            .any(|entry| entry["tool"] == "skopeo")
+    );
 }
 
 #[test]
@@ -364,9 +421,9 @@ fn invalid_input_and_store_setup_fail_before_acquisition() {
     let fixture = Fixture::new();
     let error = fixture
         .service()
-        .pull_image("alpine", &fixture.workspace())
+        .pull_image("https://registry.example/image", &fixture.workspace())
         .unwrap_err();
-    assert!(matches!(error, ProvisionError::Store(_)));
+    assert!(matches!(error, ProvisionError::InvalidReference { .. }));
     assert!(fixture.calls().is_empty());
     assert!(!Path::new(&fixture.config.hpc_image_store).exists());
     assert!(!Path::new(&fixture.config.parallax_imagestore).exists());

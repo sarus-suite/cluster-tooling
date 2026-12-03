@@ -5,6 +5,7 @@ use crate::{
     Error, ImageSelector, ImportOptions, ListReport, LocalRef, OverlayStorage, PullContext,
     PullOptions, RemoveReport, Store, StoreConfig, TransferContext,
 };
+use oci_spec::distribution::{ParseError, Reference};
 use raster::{Config, hook_run};
 use sarus_suite_podman_driver::{self as podman_driver, PodmanCtx};
 use std::{
@@ -59,9 +60,15 @@ pub enum ProvisionError {
     ImageUnavailable { reference: String },
     #[error("Podman returned an invalid default graphroot: {reason}")]
     InvalidGraphroot { reason: String },
+    #[error("invalid image reference {reference}: {source}")]
+    InvalidReference {
+        reference: String,
+        #[source]
+        source: ParseError,
+    },
 }
 
-/// Coordinates the authoritative image store and the Parallax runtime cache.
+/// Coordinates the image store and the Parallax runtime cache
 pub struct ImageService<'a> {
     config: &'a Config,
     store: Store,
@@ -138,7 +145,7 @@ impl<'a> ImageService<'a> {
         let reference = LocalRef::new(reference)?;
         let _mutation_lock = ProvisionLock::acquire(&self.lock_path)?;
 
-        // Resolve before touching Parallax so a missing or damaged authoritative
+        // Resolve before touching Parallax so a missing or damaged 
         // reference has no runtime-store side effects. Provisioning migrates the
         // digest selector, so use that same identity for removal.
         let selector = ImageSelector::new(reference.to_string())?;
@@ -154,8 +161,8 @@ impl<'a> ImageService<'a> {
             &resolved,
         )?;
 
-        // Parallax is a reconstructible cache. Removing it first leaves the
-        // authoritative reference available when runtime cleanup fails.
+        // Parallax is a runtime cache. Removing it first leaves the
+        // hpc store reference available if the runtime cleanup fails.
         self.store.remove(&reference).map_err(Into::into)
     }
 
@@ -165,7 +172,7 @@ impl<'a> ImageService<'a> {
         temporary_directory: &Path,
         acquisition: Acquisition,
     ) -> ProvisionResult<ImageSelector> {
-        let selector = ImageSelector::new(reference)?;
+        let selector = normalized_selector(reference)?;
         // TODO: future optimization to more narrowly scope to only when we need exclusive locks
         let _mutation_lock = ProvisionLock::acquire(&self.lock_path)?;
 
@@ -460,6 +467,18 @@ impl<'a> ImageService<'a> {
     }
 }
 
+/// Use the oci-spec crate to obtain an offline docker-compatible short-name normalization
+fn normalized_selector(reference: &str) -> ProvisionResult<ImageSelector> {
+    let normalized =
+        reference
+            .parse::<Reference>()
+            .map_err(|source| ProvisionError::InvalidReference {
+                reference: reference.to_owned(),
+                source,
+            })?;
+    ImageSelector::new(normalized.to_string()).map_err(Into::into)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Acquisition {
     CachedOrPull,
@@ -513,6 +532,33 @@ fn provision_lock_path(store_root: &Path) -> ProvisionResult<PathBuf> {
     let mut lock_name = OsString::from(file_name);
     lock_name.push(".provision.lock");
     Ok(parent.join(lock_name))
+}
+
+#[cfg(test)]
+mod normalization_tests {
+    use super::normalized_selector;
+
+    #[test]
+    fn image_service_applies_docker_compatible_reference_defaults() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let cases = [
+            ("alpine", "docker.io/library/alpine:latest".to_owned()),
+            ("alpine:3.20", "docker.io/library/alpine:3.20".to_owned()),
+            (
+                "team/tool:release",
+                "docker.io/team/tool:release".to_owned(),
+            ),
+            ("quay.io/team/tool:1", "quay.io/team/tool:1".to_owned()),
+            (
+                &format!("alpine@{digest}"),
+                format!("docker.io/library/alpine@{digest}"),
+            ),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(normalized_selector(input).unwrap().as_str(), expected);
+        }
+    }
 }
 
 #[derive(Debug)]
