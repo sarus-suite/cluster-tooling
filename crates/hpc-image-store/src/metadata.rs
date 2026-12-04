@@ -205,7 +205,7 @@ impl RefMetadata {
         Ok(metadata)
     }
 
-    /// Synthetic stage-2 fixtures do not model an acquisition operation.
+    /// Synthetic publication fixtures do not model an acquisition operation.
     #[cfg(test)]
     pub(crate) fn new(local_ref: LocalRef, stored_root: Sha256Digest) -> Self {
         Self::new_import(

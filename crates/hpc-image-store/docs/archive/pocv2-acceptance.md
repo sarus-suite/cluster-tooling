@@ -1,9 +1,11 @@
 # PoC v2 acceptance inventory
 
+> Historical record. See [current validation](../validation.md) for maintained checks and results.
+
 The [PoC v2 implementation plan](pocv2-implementation-plan.md) defines intended
 requirements and stage boundaries. This inventory connects those requirements
 to fixtures, observable acceptance cases, test targets, and evidence. The
-[architecture](architecture.md) remains authoritative for implemented behavior.
+[architecture](../architecture.md) remains authoritative for implemented behavior.
 This inventory introduces no independent requirements.
 
 For context, see the plan's [baseline](pocv2-implementation-plan.md#purpose-and-current-baseline),
@@ -16,7 +18,7 @@ cases remain **Planned**, even where existing tests preserve part of their behav
 
 When requirements change, update the plan first, then update affected acceptance
 cases here. Record concrete passing evidence for the full case before changing
-its status. The [development guide](development.md) records validation runs and
+its status. The [development guide](pocv2-development.md) records validation runs and
 their limits.
 
 ## Fixtures and evidence conventions

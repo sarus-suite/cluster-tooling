@@ -1,11 +1,13 @@
 # Deferred PoC v3 assessment: reference resolution and Sarus integration
 
+> Historical record. See [current validation](../validation.md) for maintained checks and results.
+
 ## Status and motivation
 
 This assessment was recorded on 29 October 2026 for future PoC v3 planning.
 The work is deferred and outside [PoC v2](pocv2-implementation-plan.md). It is
 neither an approved implementation plan nor a claim that the integration is
-already supported. The [architecture](architecture.md) remains authoritative
+already supported. The [architecture](../architecture.md) remains authoritative
 for current store behavior.
 
 The intended future direction is for hpc-image-store to become the only image
@@ -25,10 +27,10 @@ The store's `ImageSelector` requires a tag or digest, preserves spelling, and
 does not supply an implicit `latest`, registry, or namespace. Local lookup
 uses literal repository names. `Store::pull` selects its local destination
 before remote inspection, then passes `docker://...` references to Skopeo for
-inspection and digest-pinned copying. See [selectors](../src/identity.rs),
-[pull](../src/pull.rs), and [destination naming](../src/transfer.rs).
+inspection and digest-pinned copying. See [selectors](../../src/identity.rs),
+[pull](../../src/pull.rs), and [destination naming](../../src/transfer.rs).
 
-Today, [sarusctl's pull workflow](../../sarusctl/src/lib.rs) delegates acquisition
+Today, [sarusctl's pull workflow](../../../sarusctl/src/lib.rs) delegates acquisition
 to Podman, checks Podman storage, and then migrates the image into parallax.
 The run workflow also consults parallax to decide whether acquisition is needed.
 Both decisions would need to change when the persistent store becomes the

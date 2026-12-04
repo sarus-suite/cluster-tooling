@@ -2,7 +2,7 @@
 //! caller. The transfer library inherits that context without changing it.
 use hpc_image_store::{
     CheckScope, Error, ImageSelector, ImportOptions, LocalRef, Platform, Store, StoreConfig,
-    TransferContext, format_list_podman,
+    StoreMetadata, TransferContext, format_list_podman,
 };
 use serde_json::{Value, json};
 use std::{
@@ -79,24 +79,45 @@ fn fixture(directory: &Path, layer: &[u8], marker: &str, architecture: &str) -> 
 
 // Run within the existing disposable-storage invocation. A second top-level
 // test could otherwise compete for explicitly supplied containers-storage.
-fn poc_lifecycle(directory: &Path, source: &str, output: &str, context: &TransferContext) {
+fn import_lifecycle(
+    directory: &Path,
+    source: &str,
+    replacement: &str,
+    output: &str,
+    context: &TransferContext,
+) {
     let store = Store::new(StoreConfig::new(directory.join("lifecycle-store")).unwrap());
-    let keeper = LocalRef::new("poc/keeper:tag").unwrap();
-    let target = LocalRef::new("poc/target:tag").unwrap();
+    let root = store.config().root();
+    let keeper = LocalRef::new("lifecycle/keeper:tag").unwrap();
+    let target = LocalRef::new("lifecycle/target:tag").unwrap();
     let keeper_selector = parse_selector(keeper.as_str());
     let target_selector = parse_selector(target.as_str());
+
+    assert!(!root.exists());
+    let inventory = store.list().unwrap();
+    assert!(
+        inventory.complete && !inventory.has_errors(),
+        "{inventory:?}"
+    );
+    assert!(inventory.entries.is_empty());
+    let marker = StoreMetadata::from_json(&fs::read(root.join("store.json")).unwrap()).unwrap();
+    assert_eq!(marker.version(), 2);
+    assert!(!root.join(".store-init-pending").exists());
+    assert!(!store.exists(&target_selector).unwrap());
+    let store_lock = root.join("locks/store.lock");
+    let lock_before = fs::metadata(&store_lock).unwrap();
+
     let kept = store
         .import(
-            &parse_selector(source),
+            &parse_selector(replacement),
             Some(&keeper_selector),
             context,
             &ImportOptions::default(),
         )
         .unwrap();
-    assert!(!store.config().root().join("pending-mutation.json").exists());
-    let store_lock = store.config().root().join("locks/store.lock");
-    let lock_before = fs::metadata(&store_lock).unwrap();
-    assert!(!store.exists(&target_selector).unwrap());
+    assert_lifecycle_idle(root);
+    let blobs = root.join("blobs/sha256");
+    let keeper_blobs = snapshot::snapshot(&blobs);
     let acquired = store
         .import(
             &parse_selector(source),
@@ -105,48 +126,84 @@ fn poc_lifecycle(directory: &Path, source: &str, output: &str, context: &Transfe
             &ImportOptions::default(),
         )
         .unwrap();
-    assert!(!store.config().root().join("pending-mutation.json").exists());
-    assert_eq!(acquired.stored_root, kept.stored_root);
+    assert_lifecycle_idle(root);
+    assert_ne!(acquired.stored_root, kept.stored_root);
     assert!(store.exists(&target_selector).unwrap());
+    let target_pointer = root.join("refs").join(target.encoded_path()).join("ref");
+    let retired_raw = fs::canonicalize(&target_pointer).unwrap();
+    let before_replacement = snapshot::snapshot(&blobs);
+    let retired_blobs: Vec<_> = before_replacement
+        .keys()
+        .filter(|path| !keeper_blobs.contains_key(*path))
+        .collect();
+    assert!(!retired_blobs.is_empty());
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(blobs.join(acquired.stored_root.hex())).unwrap()).unwrap();
+    let layer = manifest["layers"][0]["digest"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("sha256:")
+        .unwrap();
+    assert!(keeper_blobs.contains_key(Path::new(layer)));
+
+    let replaced = store
+        .import(
+            &parse_selector(replacement),
+            Some(&target_selector),
+            context,
+            &ImportOptions {
+                replace: true,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(replaced.stored_root, kept.stored_root);
+    assert_lifecycle_idle(root);
+    assert!(!retired_raw.exists());
+    for path in retired_blobs {
+        assert!(!blobs.join(path).exists());
+    }
+    let after_replacement = snapshot::snapshot(&blobs);
+    assert_eq!(after_replacement.len(), keeper_blobs.len());
+    for (path, entry) in keeper_blobs {
+        // Directory timestamps change as objects are added and removed.
+        if !path.as_os_str().is_empty() {
+            assert_eq!(after_replacement.get(&path), Some(&entry));
+        }
+    }
+
     let inventory = store.list().unwrap();
-    assert!(!inventory.has_errors(), "{inventory:?}");
+    assert!(
+        inventory.complete && !inventory.has_errors(),
+        "{inventory:?}"
+    );
     assert_eq!(inventory.entries.len(), 2);
     let checked = store.check(&CheckScope::All).unwrap();
-    assert!(!checked.has_errors(), "{checked:?}");
-    store
+    assert!(checked.complete && !checked.has_errors(), "{checked:?}");
+    assert_eq!(checked.entries.len(), 2);
+    let exported = store
         .export(&target_selector, Some(&parse_selector(output)), context)
         .unwrap();
+    assert_eq!(exported.stored_manifest, replaced.stored_root);
     let restored: Value = serde_json::from_slice(&run(Command::new(&context.skopeo)
         .args(["inspect", "--config"])
         .arg(format!("containers-storage:{output}"))))
     .unwrap();
-    assert_eq!(restored["config"]["Env"][0], "MARKER=one");
+    assert_eq!(restored["config"]["Env"][0], "MARKER=two");
 
-    let target_pointer = store
-        .config()
-        .root()
-        .join("refs")
-        .join(target.encoded_path())
-        .join("ref");
     let target_raw = fs::canonicalize(target_pointer).unwrap();
-    let shared_before = snapshot::snapshot(&store.config().root().join("blobs/sha256"));
     store.remove(&target).unwrap();
+    assert_lifecycle_idle(root);
     assert!(!target_raw.exists());
-    assert_eq!(
-        snapshot::snapshot(&store.config().root().join("blobs/sha256")),
-        shared_before
-    );
-    assert!(!store.config().root().join("pending-mutation.json").exists());
+    assert_eq!(snapshot::snapshot(&blobs), after_replacement);
     assert!(!store.exists(&target_selector).unwrap());
     assert!(store.exists(&keeper_selector).unwrap());
+
     store.remove(&keeper).unwrap();
-    // Assert completion immediately, without another maintenance action.
-    assert!(!store.config().root().join("pending-mutation.json").exists());
-    for relative in ["blobs/sha256", "raw_images", "tmp", "refs"] {
+    assert_lifecycle_idle(root);
+    for relative in ["blobs/sha256", "raw_images", "refs"] {
         assert_eq!(
-            fs::read_dir(store.config().root().join(relative))
-                .unwrap()
-                .count(),
+            fs::read_dir(root.join(relative)).unwrap().count(),
             0,
             "remaining lifecycle data in {relative}"
         );
@@ -154,9 +211,14 @@ fn poc_lifecycle(directory: &Path, source: &str, output: &str, context: &Transfe
     let lock_after = fs::metadata(store_lock).unwrap();
     assert_eq!(lock_after.dev(), lock_before.dev());
     assert_eq!(lock_after.ino(), lock_before.ino());
-    // This export shares the source image ID. Remove only its added name so
-    // later Podman inventory assertions still observe the original fixture.
+    // Remove only the name added by export, preserving both fixture images.
     run(Command::new(&context.podman).args(["untag", output, output]));
+}
+
+fn assert_lifecycle_idle(root: &Path) {
+    assert!(!root.join("pending-mutation.json").exists());
+    assert!(!root.join(".pending-mutation-next.json").exists());
+    assert_eq!(fs::read_dir(root.join("tmp")).unwrap().count(), 0);
 }
 
 fn try_exclusive(path: &Path) -> bool {
@@ -275,7 +337,7 @@ fn real_rootless_round_trip() {
     };
     let one = fixture(directory, &layer, "one", architecture);
     let two = fixture(directory, &layer, "two", architecture);
-    let prefix = format!("localhost/hpc-stage3-test-{}", std::process::id());
+    let prefix = format!("localhost/hpc-transfer-test-{}", std::process::id());
     let source = format!("{prefix}:source");
     let other = format!("{prefix}:other");
     let output = format!("{prefix}:output");
@@ -285,10 +347,11 @@ fn real_rootless_round_trip() {
             .arg(format!("oci:{}", layout.display()))
             .arg(format!("containers-storage:{name}")));
     }
-    poc_lifecycle(
+    import_lifecycle(
         directory,
         &source,
-        &format!("{prefix}:poc-output"),
+        &other,
+        &format!("{prefix}:lifecycle-output"),
         &context,
     );
     let store = Store::new(StoreConfig::new(directory.join("store")).unwrap());
