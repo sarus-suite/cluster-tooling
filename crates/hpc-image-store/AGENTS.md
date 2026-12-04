@@ -12,11 +12,10 @@ Before planning or changing storage behavior, read the relevant sections of:
 - [Architecture](docs/architecture.md): authoritative behavior, guarantees, and boundaries.
 - [User guide](docs/user-guide.md) and [library guide](docs/library-guide.md): current usage and interfaces.
 - [Administration](docs/administration.md): installation and operational responsibilities.
-- [Development](docs/development.md): checks, test harnesses, current PoC state, and validation limits.
+- [Validation](docs/validation.md): checks, test harnesses, current results, and validation limits.
 
-The documents under `docs/archive/` are historical references. Their stage
-sequence, acceptance criteria, and future-work statements do not authorize or
-prescribe subsequent work. Establish scope from the user's current request.
+The documents under `docs/archive/` are historical references. Establish scope
+from the user's current request.
 
 Check the source, tests, and git status to establish the actual implementation
 state. If the architecture and implementation conflict on a consequential
@@ -111,5 +110,5 @@ storage decisions.
 
 Keep the architecture as the authoritative reference. If a handoff is needed,
 record current state, validation, unresolved issues, and authorized follow-up work
-in the development guide without duplicating the architecture. In the final report, explain
+in the validation guide without duplicating the architecture. In the final report, explain
 what changed, why, how it was checked, and any remaining limits.

@@ -1,10 +1,12 @@
 # PoC v2 implementation plan
 
+> Historical record. See [current validation](../validation.md) for maintained checks and results.
+
 ## Purpose and current baseline
 
 PoC v2 simplifies coordination and makes each mutation finish its own content
 lifecycle. Stages 1 through 7, including Stages 4.1 through 4.3, are implemented;
-Stage 8 remains planned. The [architecture](architecture.md) is the authoritative reference for delivered
+Stage 8 remains planned. The [architecture](../architecture.md) is the authoritative reference for delivered
 behavior and is updated as each stage completes.
 The plans and results under `archive/` remain historical records.
 
@@ -24,7 +26,7 @@ preparation; `transfer`, `pull`, `staging`, `cas`, and `refs` for mutation;
 queries; and `mutation` and `recovery` for recorded reclamation. `main` and `presentation` own CLI
 dispatch and output. Use the existing synthetic fixtures, fault checkpoints,
 subprocess workers, controlled registry, and disposable real-transfer harness
-described in the [development guide](development.md).
+described in the [development guide](pocv2-development.md).
 
 ## Target contracts
 
@@ -239,7 +241,7 @@ writers serialize across names, and copy children inherit one lock descriptor.
 New stores use format 2/schema 3 without ref-lock directories. Prune retains
 content and empty ref-directory cleanup, with obsolete lock report categories
 removed. The [acceptance inventory](pocv2-acceptance.md) records test evidence;
-the [development guide](development.md) records validation and intermediate limits.
+the [development guide](pocv2-development.md) records validation and intermediate limits.
 
 **Intermediate limits:** mutations still have the old content lifecycle;
 availability and prune remain available. Format 2 alone does not yet establish
@@ -279,7 +281,7 @@ completion. Operation preparation recovers under exclusive access; readers
 release shared access and retry after recovery. Synthetic mutations exercise
 replacement, removal, shared and nested dependencies, and interruption of both
 mutation and recovery. The [acceptance inventory](pocv2-acceptance.md) records
-REC-01 through REC-07 evidence; the [development guide](development.md) records
+REC-01 through REC-07 evidence; the [development guide](pocv2-development.md) records
 validation and its limits.
 
 **Intermediate limits:** the protocol is testable, but public mutations do not

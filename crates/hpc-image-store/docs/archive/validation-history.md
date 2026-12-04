@@ -3,8 +3,8 @@
 > Archived from the crate README on 28 October 2026. These dated results
 > describe earlier implementations and environments. They are not current
 > checks or instructions for future work. See the
-> [development guide](../development.md) for the PoC closure record and
-> [deferred validation](../deferred-validation.md) for qualification limits.
+> [development guide](pocv2-development.md) for the PoC v2 closure record and
+> [deferred validation](deferred-validation.md) for qualification limits.
 
 
 On 2026-10-22, unused-ref bookkeeping cleanup passed 190 ordinary tests,
