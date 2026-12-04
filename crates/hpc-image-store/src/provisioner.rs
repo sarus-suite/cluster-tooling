@@ -145,7 +145,7 @@ impl<'a> ImageService<'a> {
         let reference = LocalRef::new(reference)?;
         let _mutation_lock = ProvisionLock::acquire(&self.lock_path)?;
 
-        // Resolve before touching Parallax so a missing or damaged 
+        // Resolve before touching Parallax so a missing or damaged
         // reference has no runtime-store side effects. Provisioning migrates the
         // digest selector, so use that same identity for removal.
         let selector = ImageSelector::new(reference.to_string())?;
@@ -173,7 +173,15 @@ impl<'a> ImageService<'a> {
         acquisition: Acquisition,
     ) -> ProvisionResult<ImageSelector> {
         let selector = normalized_selector(reference)?;
-        // TODO: future optimization to more narrowly scope to only when we need exclusive locks
+        // Cached fast lookup, return if in-cache, else continue to full path.
+        if acquisition == Acquisition::CachedOrPull
+            && let Some(reference) = self.cached_in_parallax(&selector, temporary_directory)?
+        {
+            return Ok(reference);
+        }
+
+        // Acquire mutation lock: another process may try to change
+        // either store since the cached fast lookup.
         let _mutation_lock = ProvisionLock::acquire(&self.lock_path)?;
 
         self.ensure_store_locations()?;
@@ -185,7 +193,7 @@ impl<'a> ImageService<'a> {
         let parallax_context = self.parallax_context(temporary_directory);
         let parallax_path = PathBuf::from(&self.config.parallax_path);
 
-        // Fast path: the image is already provisioned in Parallax
+        // Acquisition may have selected an image already provisioned in Parallax.
         if podman_driver::parallax_exist(&parallax_path, &parallax_context, &digest_reference)? {
             return ImageSelector::new(digest_reference).map_err(Into::into);
         }
@@ -218,6 +226,32 @@ impl<'a> ImageService<'a> {
         }
 
         ImageSelector::new(digest_reference).map_err(Into::into)
+    }
+
+    fn cached_in_parallax(
+        &self,
+        selector: &ImageSelector,
+        temporary_directory: &Path,
+    ) -> ProvisionResult<Option<ImageSelector>> {
+        // Resolution retains the store's normal shared-lock and recovery behavior.
+        // Missing or unfinished stores are prepared by the slow path instead.
+        let reference = match self.store.resolve(selector) {
+            Ok(Some(reference)) => reference,
+            Ok(None) | Err(Error::MissingStore(_) | Error::InitializationIncomplete { .. }) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if self.inspect_parallax_store()? == StoreState::NeedsInitialization {
+            return Ok(None);
+        }
+        let context = self.parallax_context(temporary_directory);
+        let path = PathBuf::from(&self.config.parallax_path);
+        if podman_driver::parallax_exist(&path, &context, &reference)? {
+            Ok(Some(ImageSelector::new(reference)?))
+        } else {
+            Ok(None)
+        }
     }
 
     fn resolve_or_pull(&self, selector: &ImageSelector) -> ProvisionResult<String> {

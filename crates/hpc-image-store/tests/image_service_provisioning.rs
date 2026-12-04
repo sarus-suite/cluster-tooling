@@ -231,6 +231,32 @@ fn provisioning_normalizes_a_short_name_before_store_lookup_and_pull() {
 }
 
 #[test]
+fn cached_image_bypasses_the_provision_lock_and_mutations() {
+    let fixture = Fixture::new();
+    let selected = fixture
+        .service()
+        .ensure_image(SOURCE, &fixture.workspace())
+        .unwrap();
+    fixture.reset_calls();
+
+    // Make any attempt to open the service lock fail immediately, without a
+    // blocking lock test. The authoritative store's own lock stays intact.
+    let lock = fixture.root().join("store.provision.lock");
+    fs::rename(&lock, fixture.root().join("saved-provision.lock")).unwrap();
+    fs::create_dir(&lock).unwrap();
+
+    let cached = fixture
+        .service()
+        .ensure_image(SOURCE, &fixture.workspace())
+        .unwrap();
+    assert_eq!(cached.as_str(), selected.as_str());
+    let calls = fixture.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["tool"], "parallax");
+    assert!(args(&calls[0]).contains(&"--exist"));
+}
+
+#[test]
 fn import_refreshes_a_podman_image_before_provisioning_it() {
     let fixture = Fixture::new();
 
