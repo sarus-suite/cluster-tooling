@@ -9,7 +9,7 @@ the [library guide](library-guide.md) covers Rust callers.
 ## Tools and storage context
 
 Import requires local Podman and Skopeo. Export and registry pull require Skopeo
-only; inventory, checking, existence, and removal invoke neither tool. Import and
+only. List, check, exists, resolve, and remove invoke neither tool. Import and
 export inherit your local containers-storage configuration, environment, driver,
 and user namespace. The library does not change that configuration or select
 another driver. Remote Podman contexts are unsupported.
@@ -355,9 +355,9 @@ checking remaining refs for safe reclamation. There is no additional early
 reachability preflight. A damaged remaining manifest can therefore leave the
 name absent but cleanup unfinished. The pending record blocks ordinary access
 to the entire store, including list, check, and remove, even for healthy
-images. If that damage cannot be resolved, PoC v2 has no built-in way to restore
-ordinary access. Recovery never rolls back the visible removal. Addressing this
-limitation is future work for PoC v3 or later; do not delete the record or lock
+images. If that damage cannot be resolved, the store has no built-in way to
+restore ordinary access. Recovery never rolls back the visible removal.
+The removed name stays absent during recovery. Do not delete the record or lock
 to bypass it.
 
 For manual resolution:
@@ -384,7 +384,4 @@ For manual resolution:
 
 Recreating a disposable store whose images can be reacquired is a last resort,
 not the default resolution. It can lose local names, notes, and provenance that
-image blobs alone cannot reconstruct. A tentative
-[future repair feature](development.md#future-work-guided-in-place-repair) would
-aim to restore a store to working order in place while preserving healthy
-content and operational metadata.
+image blobs alone cannot reconstruct.

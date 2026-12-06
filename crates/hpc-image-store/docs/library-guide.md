@@ -232,10 +232,10 @@ Unrecorded remnants remain preserved without a general reclamation API.
 
 ## Resolving a stored digest reference
 
-`Store::resolve(&ImageSelector) -> Result<Option<String>>` returns an existing
-image's literal repository name and authoritative stored root digest, without
-a tag. Definite absence returns `None`; unreadable or invalid identity returns
-a typed error.
+[`Store::resolve`] takes an `&ImageSelector` and returns a `Result<Option<String>>`.
+A match contains the literal repository name and authoritative stored root
+digest as `name@sha256:…`. Definite absence returns `None`. An unreadable or
+invalid identity returns a typed error.
 
 ```no_run
 use hpc_image_store::{ImageSelector, Store, StoreConfig};
@@ -288,6 +288,14 @@ descriptor order. Pull defaults can differ from Skopeo's import/export defaults.
 and identity fields. Store format 2 and ref metadata schema 3 have no migration
 fallback. Acquisition provenance is descriptive and never a lookup alias.
 
+Import and pull cache image creation time in [`ContentMetadata::created`]. They
+use the first valid RFC 3339 timestamp other than the Unix epoch from the OCI
+config's top-level `created`, the manifest's `org.opencontainers.image.created`
+annotation, or the matching label under `config.Labels`, in that order. If none
+qualifies, they keep the original config value, including `None` when it is
+absent. Listing exposes the cached value. Replacing the ref recomputes the
+value from the newly acquired content. Acquisition time is a separate field.
+
 ## Errors and visible changes
 
 Store preparation, locking, selection, capability, and tool failures return
@@ -326,8 +334,7 @@ preflight. Damage in another ref can therefore leave the name absent while
 cleanup remains pending. Until safe recovery is possible, all ordinary operations
 are blocked, including list, explicit check, and remove. They provide no
 recovery bypass. Preserve pending records and the permanent lock; structural
-damage may need coherent restoration or maintainer-reviewed repair. Addressing
-this access limitation is deferred to PoC v3 or later, outside PoC v2.
+damage may need coherent restoration or maintainer-reviewed repair.
 
 Pull recovery does not retry the transfer or contact the registry. Capability
 and source-resolution failures before recording retain their original error

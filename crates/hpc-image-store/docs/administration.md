@@ -1,8 +1,8 @@
 # Administration and installation
 
-The first PoC supports cooperating processes in a user-owned store on Linux.
-Group-writable stores are not supported. Local results do not qualify Lustre or
-VAST deployments; see [deferred validation](deferred-validation.md). The
+The store supports cooperating processes under user ownership on Linux.
+The [validation guide](validation.md) describes the limits of local evidence
+for Lustre and VAST deployments. The
 [architecture](architecture.md) is the reference for initialization, locking,
 publication, and durability contracts.
 
@@ -22,8 +22,7 @@ ensure that directory is on `PATH`. To build without installing, use
 Cargo's configured target directory, normally `target/release/`.
 
 The library is consumed through a workspace path dependency and is not published
-to crates.io. There is no service or daemon to install. Application integration
-is outside this PoC.
+to crates.io. There is no service or daemon to install.
 
 | Operation | External requirements |
 | --- | --- |
@@ -34,9 +33,8 @@ is outside this PoC.
 
 The library checks Skopeo capabilities rather than enforcing a numeric version
 floor: shared-blob support, platform flags when requested, and preservation for
-pull/export are required. Earlier local validation used Podman 5.4.2 and Skopeo
-1.18.0; those are historical tested versions, not a deployment compatibility
-promise. Current run versions belong in the [development record](development.md).
+pull/export are required. See the [validation guide](validation.md) for versions
+used in local tests.
 
 ## Prepare a store location
 
@@ -75,7 +73,7 @@ that owner's direct modification. Keep published blobs immutable and preserve
 the permanent `locks/store.lock` identity.
 
 Store format 2 and metadata schema 3 have no migration fallback. Explicitly
-recreate obsolete disposable development stores or refs when appropriate;
+recreate obsolete disposable stores or refs when appropriate;
 format 1 is rejected without modification. Never assume the library will delete
 or convert existing stores.
 
@@ -92,7 +90,7 @@ existing rootless namespace, `podman unshare` is a caller-controlled fallback;
 the library never launches it automatically. Rootless operation may require
 site-configured user namespaces and subordinate UID/GID mappings. Test fixtures
 use disposable storage and have additional requirements documented separately
-in the development guide.
+in the [validation guide](validation.md).
 
 Registry pull keeps authentication, certificate, policy, and optional TLS settings
 separate from containers-storage. Skopeo reads inherited configuration or the
@@ -139,10 +137,8 @@ Import, pull, and remove create records and finish their lifecycle before
 success. Unrecorded remnants are not automatically recovered. Import and pull
 replacement, and removal, reject damaged target identities or unreadable
 dependency declarations before changing the ref, preserving evidence.
-This does not add general
-repair, migration, or a new operational recovery command. Incomplete format-2
-development stores may be recreated between stages without a compatibility
-promise. Local interruption tests do not qualify power-loss or cross-node behavior.
+Local interruption tests establish recovery ordering and failure handling.
+Power-loss and cross-node behavior require site validation.
 
 After a durability error, a namespace change may already be visible. Inspect
 state before retrying; the library does not roll back published refs. Import, pull,
@@ -154,9 +150,8 @@ Removal checks remaining reachability after durably unlinking the name. Damage
 in another ref can block that cleanup, leaving the name absent and preventing
 all ordinary access to the store, including list, check, and remove.
 An unresolved structural failure may require coherent backup restoration or
-maintainer-reviewed repair; PoC v2 offers no built-in repair or recovery bypass.
-Preserve records and locks. Addressing this limitation is deferred to PoC v3
-or later.
+maintainer-reviewed repair; the current implementation offers no built-in
+repair or recovery bypass. Preserve records and locks during investigation.
 
 Back up or snapshot the store, including refs and operational metadata, using
 site procedures that preserve a coherent state. Blob content alone cannot

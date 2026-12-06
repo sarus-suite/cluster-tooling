@@ -1,10 +1,8 @@
 # HPC image store architecture
 
-This is the authoritative architecture reference for the implemented PoC v2 Stage 7.
-It describes current behavior and the guarantees that changes must preserve.
-The source and tests establish what is implemented; consequential differences
-from this contract require explicit resolution. The archived design and plan
-are historical records. The PoC v2 implementation plan defines the remaining stages, whose features are not yet implemented.
+This is the authoritative architecture reference for the current store behavior
+and its guarantees. The source and tests establish what is implemented;
+consequential differences from this contract require explicit resolution.
 
 ## Purpose and boundaries
 
@@ -15,7 +13,7 @@ and provides no registry service, registry push, global catalog, automatic
 repair, deep check, or migration of existing stores.
 
 The synchronous library owns storage behavior, preparation, locking, transfers,
-and typed diagnostics. The development CLI parses arguments and presents library
+and typed diagnostics. The CLI parses arguments and presents library
 reports. Its eight commands are `import`, `pull`, `export`, `list`, `check`,
 `exists`, `resolve`, and `remove`. Presentation code formats collected reports
 without opening the store.
@@ -27,8 +25,7 @@ multi-platform stored images, index-parent inventory, nested-index source
 resolution, and platform-selecting index export are unsupported. Complete graph
 traversal of encountered indexes remains essential for checking and safe reclamation.
 
-Stores coordinate cooperating processes owned by one user. Group-writable stores
-and application integration require future work. Cross-node visibility, locking,
+Stores coordinate cooperating processes owned by one user. Cross-node visibility, locking,
 required filesystem primitives, and crash persistence on Lustre/VAST remain
 unqualified; local tests establish ordering and failure handling rather than
 deployment guarantees. No weaker filesystem fallback is substituted when a
@@ -83,13 +80,15 @@ counts unique manifest, configuration, and layer objects, excluding wrapper
 files. It is neither Podman's unpacked size nor an estimate of removal savings;
 shared content prevents summing ref sizes into total store use.
 
-Import and pull cache the first valid RFC 3339 creation time that is not exactly
-the Unix epoch, preferring the config's top-level `created`, then the manifest's
-`org.opencontainers.image.created` annotation, then the config's matching label.
-The selected text is preserved. If none qualifies, the original config value
-is retained, including an absent value. Unusable optional label metadata is
-ignored. Acquisition time and history entries are not creation-time fallbacks.
-Listing does not refresh existing caches; reacquiring with a replace does.
+Import and pull cache creation time in `ContentMetadata::created`. If the config's
+top-level `created` is missing, is invalid timestamp text, or denotes the Unix
+epoch, try the manifest's `org.opencontainers.image.created` annotation, then the
+matching label under the image config's `config.Labels`. Use the first valid
+RFC 3339 timestamp other than the epoch and preserve its original text. If no
+candidate qualifies, retain the original config value, including absence.
+Acquisition time and image history are separate from this display field.
+Listing reads the cached value, and replacement recomputes it from the newly
+acquired content.
 
 Import provenance records the requested source and containers-storage image ID.
 Pull records the requested registry selector and resolved manifest digest, which
@@ -360,8 +359,9 @@ Unsafe-to-delete content and the pending record remain; ordinary operations,
 including list, check, and remove, are blocked by preparation until safe
 recovery can finish. Recovery does not restore the removed name. Structural
 damage can therefore lock users out of ordinary store access without a built-in
-resolution. Preserve records and locks; general repair and ways to restore
-access are currently deferred and not on the design scope.
+resolution. Preserve records and locks during investigation.
+General repair and ways to restore
+access are currently not part of the design scope.
 
 After a namespace change, `Error::Durability` identifies the potentially visible
 change and failed sync path; recorded mutation errors retain this as their cause.
@@ -371,13 +371,9 @@ staged copies and hard links disappear during successful cleanup.
 
 ## Recorded mutations and automatic recovery
 
-Stage 3 supplies recorded mutation primitives and automatic recovery in every
-operation's preparation. Stages 4.1 through 4.3 integrate public import, pull,
-and remove with that protocol. Legacy unrecorded remnants are not automatically
-recovered. There is no recovery command or public method. Import, pull, and list
-may initialize stores and recover pending setup; format 2/schema 3 remain unchanged.
-Intermediate format-2 stores may be recreated as the protocol is completed;
-compatibility between incomplete stages is not promised.
+Import, pull, and remove use the recorded mutation protocol. Operation
+preparation automatically finishes pending recorded work. Import, pull, and list
+also handle pending setup. Unrecorded remnants remain in place.
 
 `pending-mutation.json` is the durable snapshot of a mutation whose lifecycle
 has not yet finished. It exists during normal execution of a recorded mutation;
@@ -506,8 +502,8 @@ specified above; other queries create no coordination bookkeeping. Pending
 recorded mutation recovery may change persistent content before a query starts.
 
 `Store::exists(&ImageSelector) -> Result<bool>` observes identity under the shared
-store lock, after any prerequisite recorded recovery. It replaces availability
-and its diagnostic types. It does not initialize a store.
+store lock, after any prerequisite recorded recovery. It requires completed
+initialization.
 
 For a tagged name, only the canonical terminal `ref` entry establishes presence.
 Encoded directories used only by longer names do not count. Inspection does not
@@ -565,7 +561,7 @@ Unrecorded remnants remain preserved, including abandoned trees and objects
 that are not owned by an active mutation record. There is no general orphan
 collector or automatic repair. Unexpected contents beneath `locks/` are not
 adopted or reclaimed, and the permanent store-lock identity always survives
-cleanup. These limits also apply to disposable intermediate development stores.
+cleanup.
 
 ## Source and evidence
 
@@ -578,9 +574,8 @@ handle the CLI.
 
 Publication and graph fixtures, process-lock tests, existence tests, mutation
 and recovery regressions, controlled registry fixtures, and local real-transfer
-tests provide implementation evidence. The [development guide](development.md)
-records current checks and their limits. The [deferred-validation notes](deferred-validation.md)
-identify claims requiring further evidence. Upstream formats and transports are
+tests provide implementation evidence. The [validation guide](validation.md)
+records current checks and qualification limits. Upstream formats and transports are
 defined by the [OCI image layout](https://github.com/opencontainers/image-spec/blob/main/image-layout.md),
 [containers/image transports](https://github.com/containers/image/blob/main/docs/containers-transports.5.md),
 and [Skopeo copy](https://github.com/podman-container-tools/skopeo/blob/main/docs/skopeo-copy.1.md).

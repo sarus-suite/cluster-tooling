@@ -1,5 +1,7 @@
 # Development and PoC handoff
 
+> Historical record. See [current validation](../validation.md) for maintained checks and results.
+
 The current PoC implements single-platform containers-storage import/export,
 manifest-preserving registry pull, inventory, structural graph checking,
 explicit ref removal with immediate reclamation, lightweight existence queries,
@@ -13,8 +15,8 @@ unused-content reclamation. Import, pull, and list may initialize stores and
 recover recorded setup. Other operations require completed initialization.
 The crate remains private to this workspace; application integration is deferred.
 
-The [architecture](architecture.md) is authoritative. The [user guide](user-guide.md),
-[library guide](library-guide.md), and [administration guide](administration.md)
+The [architecture](../architecture.md) is authoritative. The [user guide](../user-guide.md),
+[library guide](../library-guide.md), and [administration guide](../administration.md)
 serve their respective readers. Documents under `archive/` preserve historical
 results and design/planning context; they do not prescribe future work.
 
@@ -426,7 +428,7 @@ and record types, public errors, JSON schema, format versions, protocol, and
 fault-checkpoint identifiers retain their existing meanings. The architecture
 and guides explicitly distinguish normal execution, clean idle state, and
 interrupted work, including the single active record and absence of a persistent
-recovery queue. See the [architecture](architecture.md#recorded-mutations-and-automatic-recovery)
+recovery queue. See the [architecture](../architecture.md#recorded-mutations-and-automatic-recovery)
 for the authoritative lifecycle. Public mutators were still unrecorded at that
 validation; Stage 4.1 above supersedes import behavior.
 
@@ -448,7 +450,7 @@ qualification.
 
 ## PoC v2 Stage 3: durable mutation records and recovery
 
-Stage 3 is complete. The [architecture](architecture.md#recorded-mutations-and-automatic-recovery)
+Stage 3 is complete. The [architecture](../architecture.md#recorded-mutations-and-automatic-recovery)
 describes the protocol, reserved files, ownership, cleanup ordering, reader
 retries, and failure semantics. The [acceptance inventory](pocv2-acceptance.md)
 maps REC-01 through REC-07 to passing library and CLI tests. The internal
@@ -604,7 +606,7 @@ Crate check, Clippy with warnings denied, formatting, the documentation build
 with rustdoc warnings denied, and diff checks passed. Repository Markdown links
 and generated API navigation were inspected. The original design and plan bodies
 and README validation chronology were preserved in the archive. Earlier results
-are in [validation history](archive/validation-history.md).
+are in [validation history](validation-history.md).
 
 The initial integration run exposed a test-only interaction: the lifecycle
 export added another name for the source image ID, changing a later Podman
@@ -771,7 +773,7 @@ plan, delivery commitment, public API, or change to current recovery guarantees.
 The motivation is to help users restore a damaged store to working order in
 place, preserving healthy images, local names, notes, and provenance instead
 of requiring them to discard and recreate the store. Current operational
-guidance is in the [user guide](user-guide.md#recovery-failures-and-manual-resolution).
+guidance is in the [user guide](../user-guide.md#recovery-failures-and-manual-resolution).
 
 Stage 4.3 retains the existing removal order: record intent, durably unlink the
 target, then prove remaining reachability and reclaim content. A damaged
