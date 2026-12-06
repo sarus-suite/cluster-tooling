@@ -46,7 +46,7 @@ impl SyntheticImage {
     }
 }
 
-fn object(
+pub(crate) fn object(
     objects: &mut BTreeMap<Sha256Digest, Vec<u8>>,
     media_type: &str,
     bytes: Vec<u8>,

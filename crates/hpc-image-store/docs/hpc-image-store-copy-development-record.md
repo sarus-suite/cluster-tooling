@@ -8,7 +8,7 @@ Follow the [copy implementation plan](hpc-image-store-copy-implementation-plan.m
 | 2. Build the internal copy preparation helper | Complete |
 | 3. Add copy metadata and destination-local recovery | Complete |
 | 4. Implement `Store::copy_from()` end to end | Complete |
-| 5. Verify real transfers and interrupted recovery | Pending |
+| 5. Verify real transfers and interrupted recovery | Complete |
 | 6. Expose copy in the low-level CLI | Pending |
 | 7. Verify the crate and record the final results | Pending |
 
@@ -171,3 +171,41 @@ rustfmt --check --edition 2024 --config skip_children=true \
   crates/hpc-image-store/src/{copy,copy_preparation,locks}.rs \
   crates/hpc-image-store/src/copy/tests.rs
 ```
+
+## Stage 5 — 6 December 2026
+
+Implemented in the working tree on `hpc-store-copy` from `79e0592`. With
+Skopeo 1.18.0, real OCI-to-OCI copies preserved the foreign-architecture
+manifest and its config byte for byte. Every destination blob had a separate
+inode on the same filesystem, and the source snapshot was unchanged. After
+source removal, a third store copied the image and recorded the intermediate
+store as its immediate source.
+
+Opposite-direction workers both completed after a rendezvous immediately
+before operational locking. A controlled transfer child survived termination
+of its copy worker and continued to exclude source writers and destination
+recovery while admitting source readers. After the child exited, destination
+listing removed the abandoned stage with the source directory absent.
+Separate failures at `ref.destination-sync` and `recovery.record-remove`
+reported possible publication visibility. Destination listing recovered both
+cases after source removal and preserved the committed ref and content.
+
+| Command | Result |
+| --- | --- |
+| `skopeo --version` | 1.18.0 |
+| `cargo test --locked -p hpc-image-store --lib copy::lifecycle_tests` | 4 passed, 1 ignored subprocess entry point exercised by the parent tests |
+| `cargo test --locked -p hpc-image-store --lib copy::tests` | 8 passed |
+| `git diff --check` | Passed |
+
+The following format check passed:
+
+```sh
+rustfmt --check --edition 2024 --config skip_children=true \
+  crates/hpc-image-store/src/{copy,copy_preparation,test_support}.rs \
+  crates/hpc-image-store/src/copy/lifecycle_tests.rs
+```
+
+Stage 5 has no unresolved issues. The tests ran on a local filesystem.
+Cross-node locking and crash durability on Lustre and VAST require deployment
+validation. The crate-wide sweep remains scheduled for Stage 7. Stage 6 is
+next and adds the low-level CLI command and its tests.

@@ -212,4 +212,6 @@ fn verified_transfer_directory(configured: &Path, expected: &Path) -> Result<Pat
 }
 
 #[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
 mod tests;
