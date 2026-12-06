@@ -282,6 +282,16 @@ impl StoreGuard<'_> {
     pub(crate) fn layout(&self) -> &Layout {
         self.layout
     }
+    pub(crate) fn verify_lock_identity(&self, path: &Path) -> Result<()> {
+        let held = LockIdentity::from_file(&self.layout.store_lock(), &self._lock._file)?;
+        if LockIdentity::inspect(path)? != held {
+            return Err(Error::LockIdentityChanged {
+                path: path.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn require_exclusive(&self) -> Result<()> {
         if self.operation.store_mode() != Mode::Exclusive {
             return Err(Error::Coordination(

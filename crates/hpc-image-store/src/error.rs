@@ -70,6 +70,11 @@ pub enum Error {
         source_selector: String,
         destination: String,
     },
+    #[error("explicit copy destination {destination} requires a tag")]
+    InvalidCopyDestination {
+        source_selector: String,
+        destination: String,
+    },
     #[error("cannot resolve registry source {reference}: {reason}")]
     RegistryResolution { reference: String, reason: String },
     #[error("{executable} lacks required capability {capability}")]
