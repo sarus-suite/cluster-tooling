@@ -418,7 +418,7 @@ fn inventory_formats_and_digest_export_use_the_collected_identities() {
     let config = report["entries"][0]["metadata"]["content"]["config_digest"]
         .as_str()
         .unwrap();
-    assert_eq!(report["entries"][0]["metadata"]["version"], 3);
+    assert_eq!(report["entries"][0]["metadata"]["version"], 4);
     assert_eq!(report["entries"][0]["status"], "unverified");
     for arguments in [
         vec!["list"],
@@ -1191,7 +1191,7 @@ fn recorded_acquisition(root: &std::path::Path) -> std::path::PathBuf {
     std::fs::create_dir(stage.join("layout")).unwrap();
     std::fs::write(stage.join("layout/index.json"), b"interrupted acquisition").unwrap();
     let record = serde_json::json!({
-        "version":1,"id":"123456789012","kind":"import","reference":"tool:tag",
+        "version":2,"id":"123456789012","kind":"import","reference":"tool:tag",
         "phase":"acquiring","old_raw":null,"new_raw":null,"staging":"operation-123456789012",
         "owned":[],"reused":[],"retired":[],"namespace_created":[],"cleanup":null
     });

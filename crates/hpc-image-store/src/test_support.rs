@@ -175,6 +175,18 @@ pub(crate) fn complete_image<'a>(
     reference: &LocalRef,
     image: &SyntheticImage,
 ) -> CompletedStage<'a> {
+    complete_image_with_metadata(
+        stage,
+        image,
+        RefMetadata::new(reference.clone(), image.root.digest.clone()),
+    )
+}
+
+pub(crate) fn complete_image_with_metadata<'a>(
+    stage: AcquisitionStage<'a>,
+    image: &SyntheticImage,
+    metadata: RefMetadata,
+) -> CompletedStage<'a> {
     oci::write_layout(&stage.layout_path(), &image.root).unwrap();
     let mut specs = Vec::new();
     for (digest, bytes) in &image.objects {
@@ -188,13 +200,7 @@ pub(crate) fn complete_image<'a>(
             size: bytes.len() as u64,
         });
     }
-    stage
-        .complete(
-            &image.root.digest,
-            RefMetadata::new(reference.clone(), image.root.digest.clone()),
-            specs,
-        )
-        .unwrap()
+    stage.complete(&image.root.digest, metadata, specs).unwrap()
 }
 
 /// Like the existing primitive publication fixtures, this leaves staging behind.

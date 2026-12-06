@@ -1,11 +1,12 @@
 use super::*;
 use crate::{
-    LocalRef, Store, StoreConfig,
+    Acquisition, LocalRef, RefMetadata, Store, StoreConfig,
     locks::{self, Operation},
     mutation::{Kind, Mutation},
     test_snapshot::snapshot,
     test_support::{
-        MutationFixture, NestedImages, SharedImages, complete_image, prefix_names, publish_image,
+        MutationFixture, NestedImages, SharedImages, complete_image, complete_image_with_metadata,
+        prefix_names, publish_image,
     },
 };
 use std::{
@@ -27,6 +28,120 @@ fn assert_clean(store: &Store) {
             .exists()
     );
 }
+
+#[test]
+fn list_abandons_copy_staging_and_preserves_the_existing_ref_and_cas() {
+    let fixture = MutationFixture::new();
+    let store = &fixture.store;
+    let pointer = store.layout.ref_entry(&fixture.target);
+    let ref_before = snapshot(&pointer);
+    let raw_before = snapshot(&fixture.original_raw);
+    let blobs_before = snapshot(&store.layout.blobs());
+    let guard = store.prepare(Operation::CopyDestination).unwrap();
+    let mutation = Mutation::begin(&guard, &fixture.target, Kind::Copy).unwrap();
+    let stage = mutation.stage().unwrap();
+    fs::write(stage.layout_path().join("index.json"), b"partial").unwrap();
+    let record = load(&store.layout).unwrap().unwrap();
+    assert_eq!(record.version, 2);
+    assert_eq!(record.kind, Kind::Copy);
+    assert_eq!(record.phase, Phase::Acquiring);
+    let stage_path = store.layout.staging().join(record.staging.unwrap());
+    drop(stage);
+    drop(mutation);
+    drop(guard);
+
+    assert!(!store.list().unwrap().has_errors());
+    assert_clean(store);
+    assert!(!stage_path.exists());
+    assert_eq!(snapshot(&pointer), ref_before);
+    assert_eq!(snapshot(&fixture.original_raw), raw_before);
+    assert_eq!(snapshot(&store.layout.blobs()), blobs_before);
+}
+
+#[test]
+fn list_finishes_published_copy_replacement_without_the_source() {
+    let fixture = MutationFixture::new();
+    let store = &fixture.store;
+    let image = &fixture.images.replacement;
+    let source_store = fs::canonicalize(fixture.directory.path())
+        .unwrap()
+        .join("missing-source");
+    let provenance = Acquisition::Copy {
+        source_store: source_store.clone(),
+        requested_reference: "source/tool:Release".into(),
+        resolved_digest: image.root.digest.clone(),
+    };
+    let mut metadata = RefMetadata::new(fixture.target.clone(), image.root.digest.clone());
+    metadata.acquisition = provenance.clone();
+    let shared_blob = store.layout.blob(fixture.images.shared.first().unwrap());
+    let shared_before = snapshot(&shared_blob);
+
+    let guard = store.prepare(Operation::CopyDestination).unwrap();
+    let mut mutation = Mutation::begin(&guard, &fixture.target, Kind::Copy).unwrap();
+    let stage = complete_image_with_metadata(mutation.stage().unwrap(), image, metadata);
+    let published_raw = mutation.publish(stage).unwrap();
+    let record = load(&store.layout).unwrap().unwrap();
+    assert_eq!(record.kind, Kind::Copy);
+    assert_eq!(record.phase, Phase::Intent);
+    let stage_path = store.layout.staging().join(record.staging.unwrap());
+    assert!(fixture.original_raw.exists());
+    drop(mutation);
+    drop(guard);
+
+    let report = store.list().unwrap();
+    assert!(!report.has_errors());
+    let entry = report
+        .entries
+        .iter()
+        .find(|entry| entry.local_ref.as_ref() == Some(&fixture.target))
+        .unwrap();
+    assert_eq!(entry.stored_root.as_ref(), Some(&image.root.digest));
+    assert_eq!(entry.metadata.as_ref().unwrap().acquisition, provenance);
+    assert!(published_raw.exists());
+    assert!(fixture.keeper_raw.exists());
+    assert!(!fixture.original_raw.exists());
+    for digest in &fixture.images.original_only {
+        assert!(!store.layout.blob(digest).exists());
+    }
+    for digest in &fixture.images.replacement_only {
+        assert!(store.layout.blob(digest).is_file());
+    }
+    assert_eq!(snapshot(&shared_blob), shared_before);
+    assert!(!source_store.exists());
+    assert!(!stage_path.exists());
+    assert_clean(store);
+}
+
+#[test]
+fn list_preserves_a_version_one_active_snapshot_and_its_staging() {
+    let fixture = MutationFixture::new();
+    let store = &fixture.store;
+    let guard = store.prepare(Operation::Import).unwrap();
+    let mutation = Mutation::begin(&guard, &fixture.target, Kind::Import).unwrap();
+    let stage = mutation.stage().unwrap();
+    fs::write(stage.layout_path().join("index.json"), b"partial").unwrap();
+    let mut record = load(&store.layout).unwrap().unwrap();
+    record.version = 1;
+    fs::write(
+        store.layout.pending_mutation(),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    fs::write(store.layout.pending_mutation_next(), b"partial snapshot").unwrap();
+    drop(stage);
+    drop(mutation);
+    drop(guard);
+
+    let before = snapshot(store.layout.root());
+    assert!(matches!(
+        store.list(),
+        Err(Error::Recovery { phase: "read record", source, .. })
+            if matches!(source.as_ref(), Error::InvalidMutationRecord { reason, .. }
+                if reason.contains("unsupported version"))
+    ));
+    assert_eq!(snapshot(store.layout.root()), before);
+}
+
 fn published_fixture(point: Option<&'static str>) -> MutationFixture {
     let fixture = MutationFixture::new();
     let guard = fixture.store.prepare(Operation::Import).unwrap();

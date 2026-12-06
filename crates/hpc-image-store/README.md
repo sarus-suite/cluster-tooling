@@ -68,5 +68,6 @@ The store retains one platform-specific OCI manifest per ref. A registry tag may
 select it through an index, but complete-index acquisition, multi-platform stored
 images, and index export remain unsupported. Structural checks do not hash blobs
 or certify that an image will run. Lustre/VAST cross-node behavior and crash
-durability remain unqualified. Store format 2 and ref metadata schema 3 are used;
-format-1 stores are rejected without migration.
+durability remain unqualified. The current versions are store format 2, ref
+metadata schema 4, and mutation snapshot version 2. Unsupported versions are
+rejected without migration.

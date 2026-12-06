@@ -3,6 +3,7 @@
 //! are left behind, they are used by recovery operations to bring the store
 //! to a stable, usable state again.
 //! Import, pull, and remove use these primitives.
+//! Copy records use the same acquisition lifecycle as import and pull.
 //! No Drop implementation performs filesystem work: a surviving producer may
 //! still own the locked open-file description after its wrapper disappears.
 use crate::{
@@ -25,11 +26,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const SNAPSHOT_VERSION: u32 = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Kind {
     Import,
     Pull,
+    Copy,
     Remove,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,7 +209,7 @@ impl Record {
     }
     pub fn validate(&self, layout: &Layout) -> Result<()> {
         let reject = |reason: &str| invalid(&layout.pending_mutation(), reason);
-        if self.version != 1 || !valid_id(&self.id) {
+        if self.version != SNAPSHOT_VERSION || !valid_id(&self.id) {
             return Err(reject("unsupported version or invalid operation identity"));
         }
         if self
@@ -489,7 +493,7 @@ impl<'a> Mutation<'a> {
             None => unused_identity(layout.root(), "")?,
         };
         let mut record = Record {
-            version: 1,
+            version: SNAPSHOT_VERSION,
             id,
             kind,
             reference: reference.clone(),

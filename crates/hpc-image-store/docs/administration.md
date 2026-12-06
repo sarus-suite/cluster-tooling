@@ -72,10 +72,10 @@ The store relies on cooperating processes under one owner, not protection from
 that owner's direct modification. Keep published blobs immutable and preserve
 the permanent `locks/store.lock` identity.
 
-Store format 2 and metadata schema 3 have no migration fallback. Explicitly
-recreate obsolete disposable stores or refs when appropriate;
-format 1 is rejected without modification. Never assume the library will delete
-or convert existing stores.
+The current versions are store format 2, ref metadata schema 4, and mutation
+snapshot version 2. The store preserves entries when it rejects an unsupported
+version. The library does not provide migration paths or fallbacks for obsolete versions.
+Explicitly recreate obsolete disposable stores or refs when appropriate.
 
 ## Containers-storage and registry configuration
 

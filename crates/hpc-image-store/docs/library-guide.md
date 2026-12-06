@@ -285,8 +285,11 @@ descriptor order. Pull defaults can differ from Skopeo's import/export defaults.
 `Sha256Digest` requires a complete lowercase SHA-256 digest. Removal accepts a
 `LocalRef`, rather than an `ImageSelector`, so it never resolves a digest.
 `StoreMetadata::from_json` and `RefMetadata::from_json` validate their versions
-and identity fields. Store format 2 and ref metadata schema 3 have no migration
-fallback. Acquisition provenance is descriptive and never a lookup alias.
+and identity fields. The current versions are store format 2, ref metadata
+schema 4, and mutation snapshot version 2. Unsupported versions are rejected;
+the library does not provide migration features or fallbacks.
+Acquisition provenance is descriptive and never a lookup
+alias.
 
 Import and pull cache image creation time in [`ContentMetadata::created`]. They
 use the first valid RFC 3339 timestamp other than the Unix epoch from the OCI

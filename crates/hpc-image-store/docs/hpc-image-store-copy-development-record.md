@@ -6,7 +6,7 @@ Follow the [copy implementation plan](hpc-image-store-copy-implementation-plan.m
 | --- | --- |
 | 1. Share transfer preparation and extend lock inheritance | Complete |
 | 2. Build the internal copy preparation helper | Complete |
-| 3. Add copy metadata and destination-local recovery | Pending |
+| 3. Add copy metadata and destination-local recovery | Complete |
 | 4. Implement `Store::copy_from()` end to end | Pending |
 | 5. Verify real transfers and interrupted recovery | Pending |
 | 6. Expose copy in the low-level CLI | Pending |
@@ -70,3 +70,37 @@ rustfmt --check --edition 2024 --config skip_children=true \
 The full runtime suite, strict Clippy, crate-wide formatting, and rustdoc checks remain scheduled for Stage 7. The lock order assumes all cooperating clients use consistent canonical names for the same stores. Cross-node behavior and deployment filesystems require site validation.
 
 Stage 2 has no unresolved issues. Stage 3 is next and adds copy provenance and destination-local recovery records. Stage 4 will call the helper and remove its temporary dead-code allowance.
+
+## Stage 3 — 6 December 2026
+
+Implemented in the working tree on `hpc-store-copy` from `c7db869`. Ref
+metadata schema 4 adds copy provenance and rejects a copy digest that differs
+from the stored root. Mutation snapshot version 2 adds the copy kind and uses
+the existing acquisition lifecycle under the destination guard. Store format
+remains 2. The source path is descriptive metadata.
+
+Synthetic tests cover recovery of an abandoned copy stage and a published
+replacement with an unavailable source. Recovery preserves the published ref
+and shared blobs and reclaims the retired content when it is unreferenced.
+The tests also verify that schema-3 ref metadata and a version-1 active
+snapshot are rejected with their on-disk contents preserved.
+
+| Command | Result |
+| --- | --- |
+| `cargo test --locked -p hpc-image-store --lib --quiet` | 234 passed, 7 ignored subprocess helpers |
+| `cargo test --locked -p hpc-image-store --test cli commands_finish_recorded_recovery_before_execution_and_keep_json_clean` | 1 passed |
+| `cargo test --locked -p hpc-image-store --test cli inventory_formats_and_digest_export_use_the_collected_identities` | 1 passed |
+| `cargo check --locked -p hpc-image-store --tests` | Passed |
+| `git diff --check` | Passed |
+
+The first library run exposed a test assertion that included directory
+timestamps changed by normal record cleanup. Rebuilding the test binary while
+that run was active also caused worker launches to fail. The rerun with the
+corrected assertion passed. The changed Rust files passed
+`rustfmt --check --edition 2024 --config skip_children=true`.
+
+The test-target check compiled the opt-in Docker Hub smoke test. Its runtime
+check was skipped. The broader runtime suite, strict
+Clippy, crate-wide formatting, and rustdoc remain scheduled for Stage 7.
+Stage 3 has no unresolved issues. Stage 4 will construct copy metadata and
+start destination records through `Store::copy_from()`.

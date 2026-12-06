@@ -690,7 +690,7 @@ fn import_pins_id_builds_metadata_and_exports_without_podman() {
         (CONFIG.len() + MANIFEST.len()) as u64
     );
     let metadata = fixture.read();
-    assert_eq!(metadata.version(), 3);
+    assert_eq!(metadata.version(), 4);
     assert_eq!(metadata.content.config_digest.hex(), CONFIG_DIGEST);
     assert_ne!(
         metadata.content.config_digest.hex(),
