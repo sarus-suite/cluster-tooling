@@ -3,7 +3,7 @@ use crate::{
     Sha256Digest, Store, fsutil,
     graph::GraphReader,
     initialization::require_directory,
-    locks::Operation,
+    locks::{Operation, StoreGuard},
     mutation::{Kind, Mutation},
     oci::{self, Descriptor},
     refs,
@@ -147,51 +147,46 @@ impl TransferContext {
                 .arg(storage.runroot());
         }
     }
-    fn check_capabilities(&self, shared_option: &'static str, preserve: bool) -> Result<()> {
-        let help = subprocess::run(
-            Command::new(&self.skopeo).args(["copy", "--help"]),
-            "check copy capabilities",
+    fn check_capabilities(&self, required: &[&'static str]) -> Result<()> {
+        check_skopeo_capabilities(
             &self.skopeo,
-            None,
+            &["copy", "--help"],
+            "check copy capabilities",
+            required.iter().copied(),
         )?;
-        let text = String::from_utf8_lossy(&help.stdout);
-        for capability in [
-            Some(shared_option),
-            preserve.then_some("--preserve-digests"),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            require_capability(&text, &self.skopeo, capability)?;
-        }
         if let Some(platform) = &self.platform {
-            let help = subprocess::run(
-                Command::new(&self.skopeo).arg("--help"),
-                "check platform capabilities",
+            check_skopeo_capabilities(
                 &self.skopeo,
-                None,
+                &["--help"],
+                "check platform capabilities",
+                ["--override-os", "--override-arch"]
+                    .into_iter()
+                    .chain(platform.variant.as_ref().map(|_| "--override-variant")),
             )?;
-            let text = String::from_utf8_lossy(&help.stdout);
-            for capability in ["--override-os", "--override-arch"]
-                .into_iter()
-                .chain(platform.variant.as_ref().map(|_| "--override-variant"))
-            {
-                require_capability(&text, &self.skopeo, capability)?;
-            }
         }
         Ok(())
     }
 }
-pub(crate) fn require_capability(
-    help: &str,
+pub(crate) fn check_skopeo_capabilities(
     executable: &Path,
-    capability: &'static str,
+    help_args: &[&str],
+    operation: &'static str,
+    required: impl IntoIterator<Item = &'static str>,
 ) -> Result<()> {
-    if !help.split_whitespace().any(|word| word == capability) {
-        return Err(Error::ToolCapability {
-            executable: executable.to_owned(),
-            capability,
-        });
+    let output = subprocess::run(
+        Command::new(executable).args(help_args),
+        operation,
+        executable,
+        &[],
+    )?;
+    let help = String::from_utf8_lossy(&output.stdout);
+    for capability in required {
+        if !help.split_whitespace().any(|word| word == capability) {
+            return Err(Error::ToolCapability {
+                executable: executable.to_owned(),
+                capability,
+            });
+        }
     }
     Ok(())
 }
@@ -275,7 +270,7 @@ impl Store {
         oci_argument(self.config().root())?;
         let store_guard = self.prepare(Operation::Import)?;
         refs::check_destination(&store_guard, &reference, options.replace)?;
-        context.check_capabilities("--dest-shared-blob-dir", false)?;
+        context.check_capabilities(&["--dest-shared-blob-dir"])?;
 
         let selected_source = match source.digest() {
             Some(digest) => format!("{}@{digest}", source.name()),
@@ -295,7 +290,7 @@ impl Store {
             &mut inspect,
             "inspect source image ID",
             &context.podman,
-            None,
+            &[],
         )?;
         let image_id = std::str::from_utf8(&output.stdout)
             .ok()
@@ -321,7 +316,7 @@ impl Store {
             &mut command,
             "import image",
             &context.skopeo,
-            Some(store_guard.transfer_fd()),
+            &[store_guard.transfer_fd()],
         )
         .map_err(|error| mutation.context(error))?;
 
@@ -379,10 +374,8 @@ impl Store {
         // Podman is never used by export, even to probe its availability.
         context.validate()?;
         let store_guard = self.prepare(Operation::Export)?;
-        let reference = crate::inventory::select(&store_guard, selector)?;
-        let resolved = refs::read(&store_guard, &reference)?;
-        require_manifest(&resolved.root, &resolved.raw_image)?;
-        context.check_capabilities("--src-shared-blob-dir", true)?;
+        let (reference, resolved) = select_transfer_source(&store_guard, selector)?;
+        context.check_capabilities(&["--src-shared-blob-dir", "--preserve-digests"])?;
         let mut command = context.copy_command();
         command
             .arg("--preserve-digests")
@@ -394,15 +387,26 @@ impl Store {
             &mut command,
             "export image",
             &context.skopeo,
-            Some(store_guard.transfer_fd()),
+            &[store_guard.transfer_fd()],
         )?;
         Ok(ExportReport {
-            local_ref: reference.clone(),
+            local_ref: reference,
             stored_manifest: resolved.root.digest.clone(),
             destination: destination.into(),
         })
     }
 }
+
+pub(crate) fn select_transfer_source<'a>(
+    guard: &'a StoreGuard<'a>,
+    selector: &ImageSelector,
+) -> Result<(LocalRef, refs::ResolvedRef<'a>)> {
+    let reference = crate::inventory::select(guard, selector)?;
+    let resolved = refs::read(guard, &reference)?;
+    require_manifest(&resolved.root, &resolved.raw_image)?;
+    Ok((reference, resolved))
+}
+
 fn require_manifest(root: &Descriptor, path: &Path) -> Result<()> {
     if root.media_type != OCI_MANIFEST {
         return Err(Error::InvalidObject {

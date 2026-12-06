@@ -6,7 +6,9 @@ use crate::{
     mutation::{Kind, Mutation},
     oci::Descriptor,
     refs, subprocess,
-    transfer::{acquired_content, acquisition_destination, oci_argument, require_capability},
+    transfer::{
+        acquired_content, acquisition_destination, check_skopeo_capabilities, oci_argument,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -109,14 +111,7 @@ impl PullContext {
                 ][..],
             ),
         ] {
-            let output = subprocess::run(
-                Command::new(&self.skopeo).args([action, "--help"]),
-                "check registry capabilities",
-                &self.skopeo,
-                None,
-            )?;
-            let help = String::from_utf8_lossy(&output.stdout);
-            for capability in required
+            let required = required
                 .iter()
                 .copied()
                 .chain(self.auth_file.as_ref().map(|_| "--authfile"))
@@ -133,22 +128,20 @@ impl PullContext {
                     } else {
                         "--tls-verify"
                     }
-                }))
-            {
-                require_capability(&help, &self.skopeo, capability)?;
-            }
+                }));
+            check_skopeo_capabilities(
+                &self.skopeo,
+                &[action, "--help"],
+                "check registry capabilities",
+                required,
+            )?;
         }
         if self.policy.is_some() {
-            let output = subprocess::run(
-                Command::new(&self.skopeo).arg("--help"),
+            check_skopeo_capabilities(
+                &self.skopeo,
+                &["--help"],
                 "check registry policy capability",
-                &self.skopeo,
-                None,
-            )?;
-            require_capability(
-                &String::from_utf8_lossy(&output.stdout),
-                &self.skopeo,
-                "--policy",
+                ["--policy"],
             )?;
         }
         Ok(())
@@ -161,7 +154,7 @@ impl PullContext {
                 .arg(format!("docker://{reference}")),
             "inspect raw registry object",
             &self.skopeo,
-            None,
+            &[],
         )?;
         Ok(output.stdout)
     }
@@ -230,7 +223,7 @@ impl Store {
             &mut command,
             "pull image",
             &context.skopeo,
-            Some(store_guard.transfer_fd()),
+            &[store_guard.transfer_fd()],
         )
         .map_err(|error| mutation.context(error))?;
 

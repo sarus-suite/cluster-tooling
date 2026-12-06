@@ -87,7 +87,7 @@ fn real_skopeo_subject_output_is_rejected_in_private_recorded_staging() {
             .arg(oci_argument(&stage.layout_path()).unwrap()),
         "real Skopeo subject-bearing acquisition",
         &executable,
-        Some(guard.transfer_fd()),
+        &[guard.transfer_fd()],
     )
     .unwrap();
     let root = oci::single_root(&stage.layout_path()).unwrap();
