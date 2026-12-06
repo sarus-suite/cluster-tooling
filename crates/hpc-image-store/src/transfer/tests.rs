@@ -1462,7 +1462,7 @@ fn transfer_worker() {
                 .arg(oci_argument(&stage.layout_path()).unwrap()),
             "interrupted real Skopeo acquisition",
             &executable,
-            Some(guard.transfer_fd()),
+            &[guard.transfer_fd()],
         );
         use std::os::unix::process::ExitStatusExt;
         assert!(
@@ -1488,7 +1488,7 @@ fn transfer_worker() {
             &mut command,
             "actual Skopeo lock test",
             &executable,
-            Some(guard.transfer_fd()),
+            &[guard.transfer_fd()],
         )
         .unwrap();
     } else if operation == "import" {

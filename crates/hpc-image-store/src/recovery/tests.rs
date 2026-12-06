@@ -850,7 +850,7 @@ listener.close()
                     .arg(std::env::var_os("HPC_RECOVERY_READY").unwrap()),
                 "controlled recorded acquisition",
                 Path::new("python3"),
-                Some(guard.transfer_fd()),
+                &[guard.transfer_fd()],
             )
             .unwrap();
         }
