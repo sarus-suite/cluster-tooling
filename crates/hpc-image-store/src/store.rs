@@ -3,7 +3,7 @@ use crate::{
     error::io_error,
     fsutil, initialization,
     layout::Layout,
-    locks::{Mode, Operation, StoreGuard},
+    locks::{LockIdentity, Mode, Operation, StoreGuard},
     recovery,
 };
 use std::path::{Path, PathBuf};
@@ -54,7 +54,7 @@ impl Store {
     /// Verify that the store is completely initialized without creating or
     /// recovering it.
     pub fn require_initialized(&self) -> Result<()> {
-        let _guard = self.prepare_initialized(Operation::Check)?;
+        let _guard = self.prepare_initialized(Operation::Check, None)?;
         Ok(())
     }
 
@@ -69,7 +69,15 @@ impl Store {
     // Image operations keep this guard until their entire operation finishes.
     #[allow(dead_code)]
     pub(crate) fn prepare(&self, operation: Operation) -> Result<StoreGuard<'_>> {
-        let mut guard = self.prepare_initialized(operation)?;
+        self.prepare_with_lock_identity(operation, None)
+    }
+
+    pub(crate) fn prepare_with_lock_identity(
+        &self,
+        operation: Operation,
+        expected: Option<LockIdentity>,
+    ) -> Result<StoreGuard<'_>> {
+        let mut guard = self.prepare_initialized(operation, expected)?;
 
         // If an operation already requires an exclusive guard, it can carry out
         // mutation recovery on its own.
@@ -88,20 +96,25 @@ impl Store {
             drop(guard);
             fsutil::checkpoint("recovery.reader-released", self.layout.root())?;
             // Never upgrade flock or hold a second descriptor while locked.
-            let recovery = StoreGuard::acquire(&self.layout, Operation::Recovery)?;
+            let recovery =
+                StoreGuard::acquire_with_identity(&self.layout, Operation::Recovery, expected)?;
             initialization::validate_initialized(&self.layout)?;
             recovery::recover(&recovery)?;
             drop(recovery);
             fsutil::checkpoint("recovery.reader-retry", self.layout.root())?;
-            guard = StoreGuard::acquire(&self.layout, operation)?;
+            guard = StoreGuard::acquire_with_identity(&self.layout, operation, expected)?;
             initialization::validate_initialized(&self.layout)?;
         }
     }
 
-    fn prepare_initialized(&self, operation: Operation) -> Result<StoreGuard<'_>> {
+    fn prepare_initialized(
+        &self,
+        operation: Operation,
+        expected: Option<LockIdentity>,
+    ) -> Result<StoreGuard<'_>> {
         match initialization::validate_read_prerequisites(&self.layout) {
             Ok(()) => {
-                let guard = StoreGuard::acquire(&self.layout, operation)?;
+                let guard = StoreGuard::acquire_with_identity(&self.layout, operation, expected)?;
                 let pending_setup = initialization::pending(&self.layout)?;
                 let initialized = initialization::validate_initialized(&self.layout);
                 if pending_setup && !operation.initializes() {
@@ -124,7 +137,7 @@ impl Store {
 
         initialization::initialize(&self.layout)?;
         fsutil::checkpoint("initialization.operation-retry", self.layout.root())?;
-        let guard = StoreGuard::acquire(&self.layout, operation)?;
+        let guard = StoreGuard::acquire_with_identity(&self.layout, operation, expected)?;
         initialization::validate_initialized(&self.layout)?;
         Ok(guard)
     }

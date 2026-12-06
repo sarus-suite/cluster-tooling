@@ -6,7 +6,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential ca-certificates clang libclang-dev libmunge-dev \
         bzip2 tar curl pkg-config python3 util-linux \
-        podman skopeo uidmap slirp4netns crun iptables fuse-overlayfs \
+        podman skopeo uidmap passt crun iptables fuse-overlayfs \
     && rm -rf /var/lib/apt/lists/*
 
 # Reuse the base image's user, sudo configuration and subordinate IDs. Allocate
