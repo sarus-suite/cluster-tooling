@@ -107,6 +107,15 @@ pub enum Error {
     InvalidPointer { path: PathBuf, reason: &'static str },
     #[error("invalid lock use: {0}")]
     Coordination(&'static str),
+    #[error(
+        "copy source {source_store} and destination {destination_store} refer to the same store"
+    )]
+    SameCopyStore {
+        source_store: PathBuf,
+        destination_store: PathBuf,
+    },
+    #[error("store lock identity changed at {path}")]
+    LockIdentityChanged { path: PathBuf },
     #[error("{change} at {path} may already be visible; failed to sync {sync_path}: {source}")]
     Durability {
         change: NamespaceChange,

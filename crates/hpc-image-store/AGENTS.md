@@ -37,6 +37,7 @@ requirement, report the conflict rather than silently choosing a new design.
 
 - Complete the authorized work and its required validation. Do not bring new
   features or application integration into scope without a user request.
+- Provide essential testing for changes being implemented and do not attempt to reproduce or test exotic corner cases, unless explicitly asked to do so; strive to avoid test bloat.
 - Preserve existing working-tree changes and avoid unrelated edits. Honor
   review-only requests and instructions not to modify source files.
 - Preserve unexpected store contents. Do not automatically adopt, repair,

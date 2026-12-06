@@ -5,7 +5,7 @@ Follow the [copy implementation plan](hpc-image-store-copy-implementation-plan.m
 | Stage | Status |
 | --- | --- |
 | 1. Share transfer preparation and extend lock inheritance | Complete |
-| 2. Build the internal copy preparation helper | Pending |
+| 2. Build the internal copy preparation helper | Complete |
 | 3. Add copy metadata and destination-local recovery | Pending |
 | 4. Implement `Store::copy_from()` end to end | Pending |
 | 5. Verify real transfers and interrupted recovery | Pending |
@@ -42,3 +42,31 @@ rustfmt --check --edition 2024 --config skip_children=true \
 ```
 
 The broader test suite, strict Clippy, crate-wide formatting, and rustdoc checks are deferred to the Stage 7 sweep. Stage 1 has no unresolved issues. Stage 2 is next and covers initialization, endpoint identity checks, and ordered acquisition of the two store guards.
+
+## Stage 2 — 6 December 2026
+
+Implemented in the working tree on `hpc-store-copy` from `915eb57`. The internal helper requires an initialized source and finishes any eligible destination setup before retaining either operational guard. It rejects equal canonical roots or equal permanent lock identities, then prepares the stores in canonical path order through the existing local recovery flow. It returns the shared source guard, exclusive destination guard, and canonical source path. Each newly opened operational lock descriptor is checked before waiting, including both reopens during source recovery.
+
+The focused tests cover destination setup and rejected endpoints, both acquisition orders, recovery at each endpoint, and release of the first guard on second-lock timeout. Subprocess handshakes verify that the source is unlocked during destination setup and that replacing an inspected lock produces an identity error while the replacement is held. The alias test uses hard-linked fixture locks and verifies local device and inode identity detection.
+
+| Command | Result |
+| --- | --- |
+| `cargo test --locked -p hpc-image-store --lib copy_preparation` | 7 passed, 1 ignored subprocess worker |
+| `cargo test --locked -p hpc-image-store --lib locks::tests` | 8 passed, 1 ignored subprocess worker |
+| `cargo test --locked -p hpc-image-store --lib recovery::tests` | 24 passed, 1 ignored subprocess worker |
+| `cargo test --locked -p hpc-image-store --lib tests::separate_processes_obey_the_lock_matrix` | 1 passed |
+| `cargo test --locked -p hpc-image-store --lib tests::operation_matrix_is_explicit` | 1 passed |
+| `cargo check --locked -p hpc-image-store` | Passed |
+| `git diff --check` | Passed |
+
+The changed Rust files passed the following format check:
+
+```sh
+rustfmt --check --edition 2024 --config skip_children=true \
+  crates/hpc-image-store/src/{lib,copy_preparation,locks,store,error,tests}.rs \
+  crates/hpc-image-store/src/copy_preparation/tests.rs
+```
+
+The full runtime suite, strict Clippy, crate-wide formatting, and rustdoc checks remain scheduled for Stage 7. The lock order assumes all cooperating clients use consistent canonical names for the same stores. Cross-node behavior and deployment filesystems require site validation.
+
+Stage 2 has no unresolved issues. Stage 3 is next and adds copy provenance and destination-local recovery records. Stage 4 will call the helper and remove its temporary dead-code allowance.

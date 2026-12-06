@@ -430,6 +430,7 @@ fn operation_matrix_is_explicit() {
         Operation::Check,
         Operation::Exists,
         Operation::Resolve,
+        Operation::CopySource,
     ] {
         assert_eq!(operation.store_mode(), Mode::Shared);
         assert!(!operation.initializes());
@@ -438,6 +439,8 @@ fn operation_matrix_is_explicit() {
     assert!(Operation::List.initializes());
     assert_eq!(Operation::Remove.store_mode(), Mode::Exclusive);
     assert!(!Operation::Remove.initializes());
+    assert_eq!(Operation::CopyDestination.store_mode(), Mode::Exclusive);
+    assert!(!Operation::CopyDestination.initializes());
 }
 
 #[test]

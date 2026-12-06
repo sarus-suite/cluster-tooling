@@ -4,7 +4,7 @@ use std::{
     io::{self, Write},
     os::{
         fd::{AsRawFd, RawFd},
-        unix::fs::OpenOptionsExt,
+        unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::Path,
     thread,
@@ -76,6 +76,8 @@ pub(crate) enum Operation {
     Exists,
     Resolve,
     Recovery,
+    CopySource,
+    CopyDestination,
 }
 impl Operation {
     pub fn initializes(self) -> bool {
@@ -83,10 +85,53 @@ impl Operation {
     }
     pub fn store_mode(self) -> Mode {
         match self {
-            Self::Import | Self::Pull | Self::Remove | Self::Recovery => Mode::Exclusive,
-            Self::Export | Self::List | Self::Check | Self::Exists | Self::Resolve => Mode::Shared,
+            Self::Import | Self::Pull | Self::Remove | Self::Recovery | Self::CopyDestination => {
+                Mode::Exclusive
+            }
+            Self::Export
+            | Self::List
+            | Self::Check
+            | Self::Exists
+            | Self::Resolve
+            | Self::CopySource => Mode::Shared,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LockIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl LockIdentity {
+    pub(crate) fn inspect(path: &Path) -> Result<Self> {
+        Self::from_file(path, &open_lock(path, false)?)
+    }
+
+    fn from_file(path: &Path, file: &File) -> Result<Self> {
+        let metadata = file
+            .metadata()
+            .map_err(|source| io_error("inspect lock identity", path, source))?;
+        Ok(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+}
+
+fn open_lock(path: &Path, create: bool) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|source| io_error("open lock", path, source))?;
+    require_regular_file(path, &file)?;
+    Ok(file)
 }
 
 // Closing the last descriptor releases flock. Do not explicitly unlock: a future
@@ -95,11 +140,16 @@ pub(crate) struct FileLock {
     _file: File,
 }
 impl FileLock {
-    fn acquire(path: &Path, mode: Mode, create: bool) -> Result<Self> {
+    fn acquire(
+        path: &Path,
+        mode: Mode,
+        create: bool,
+        expected: Option<LockIdentity>,
+    ) -> Result<Self> {
         let policy = LockWaitPolicy::default();
         #[cfg(test)]
         let policy = TEST_WAIT_POLICY.get().unwrap_or(policy);
-        Self::acquire_with_policy(path, mode, create, policy)
+        Self::acquire_with_policy(path, mode, create, policy, expected)
     }
 
     fn acquire_with_policy(
@@ -107,17 +157,16 @@ impl FileLock {
         mode: Mode,
         create: bool,
         policy: LockWaitPolicy,
+        expected: Option<LockIdentity>,
     ) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(create)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(|source| io_error("open lock", path, source))?;
-        require_regular_file(path, &file)?;
+        let file = open_lock(path, create)?;
+        if let Some(expected) = expected
+            && LockIdentity::from_file(path, &file)? != expected
+        {
+            return Err(Error::LockIdentityChanged {
+                path: path.to_owned(),
+            });
+        }
         let operation = match mode {
             Mode::Shared => libc::LOCK_SH,
             Mode::Exclusive => libc::LOCK_EX,
@@ -208,8 +257,21 @@ pub(crate) struct StoreGuard<'a> {
 }
 impl<'a> StoreGuard<'a> {
     pub fn acquire(layout: &'a Layout, operation: Operation) -> Result<Self> {
+        Self::acquire_with_identity(layout, operation, None)
+    }
+
+    pub(crate) fn acquire_with_identity(
+        layout: &'a Layout,
+        operation: Operation,
+        expected: Option<LockIdentity>,
+    ) -> Result<Self> {
         Ok(Self {
-            _lock: FileLock::acquire(&layout.store_lock(), operation.store_mode(), false)?,
+            _lock: FileLock::acquire(
+                &layout.store_lock(),
+                operation.store_mode(),
+                false,
+                expected,
+            )?,
             layout,
             operation,
         })
@@ -236,7 +298,7 @@ impl StoreGuard<'_> {
 }
 
 pub(crate) fn initialization_lock(layout: &Layout) -> Result<FileLock> {
-    FileLock::acquire(&layout.store_lock(), Mode::Exclusive, true)
+    FileLock::acquire(&layout.store_lock(), Mode::Exclusive, true, None)
 }
 
 #[cfg(test)]
@@ -265,7 +327,7 @@ mod tests {
         let path = std::env::var_os("HPC_LOCK_WAIT_TEST_PATH").unwrap();
         let path = Path::new(&path);
         let policy = fast_policy();
-        let result = FileLock::acquire_with_policy(path, Mode::Exclusive, false, policy);
+        let result = FileLock::acquire_with_policy(path, Mode::Exclusive, false, policy, None);
         if std::env::var("HPC_LOCK_WAIT_TEST_CASE").unwrap() == "timeout" {
             assert!(
                 matches!(result, Err(Error::LockTimeout { path: failed_path, timeout })
@@ -322,7 +384,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("lock");
         fs::write(&path, b"preserve").unwrap();
-        let holder = FileLock::acquire(&path, Mode::Exclusive, false).unwrap();
+        let holder = FileLock::acquire(&path, Mode::Exclusive, false, None).unwrap();
         let inode = fs::metadata(&path).unwrap().ino();
         let warnings = capture_worker(&path, "timeout");
         let lines: Vec<_> = warnings.lines().collect();
@@ -365,11 +427,13 @@ mod tests {
                 warning_interval: Duration::from_secs(1),
                 ..fast_policy()
             },
+            None,
         );
         assert!(matches!(result, Err(Error::LockTimeout { .. })));
         drop(holder);
         assert!(
-            FileLock::acquire_with_policy(&path, Mode::Exclusive, false, fast_policy()).is_ok()
+            FileLock::acquire_with_policy(&path, Mode::Exclusive, false, fast_policy(), None)
+                .is_ok()
         );
     }
 
@@ -377,7 +441,7 @@ mod tests {
     fn released_lock_is_acquired_by_a_waiting_contender() {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("lock");
-        let holder = FileLock::acquire(&path, Mode::Exclusive, true).unwrap();
+        let holder = FileLock::acquire(&path, Mode::Exclusive, true, None).unwrap();
         let (attempting, attempt_received) = mpsc::channel();
         let (finished, result_received) = mpsc::channel();
         let worker = thread::spawn(move || {
@@ -391,6 +455,7 @@ mod tests {
                     timeout: Duration::from_secs(1),
                     ..fast_policy()
                 },
+                None,
             );
             finished.send(result.is_ok()).unwrap();
         });
@@ -494,7 +559,7 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("lock");
         std::fs::write(&path, b"preserve").unwrap();
-        let guard = FileLock::acquire(&path, Mode::Exclusive, true).unwrap();
+        let guard = FileLock::acquire(&path, Mode::Exclusive, true, None).unwrap();
         // SAFETY: the guard owns a live descriptor; F_GETFD takes no third argument.
         let flags = unsafe { libc::fcntl(guard._file.as_raw_fd(), libc::F_GETFD) };
         assert!(flags >= 0);
