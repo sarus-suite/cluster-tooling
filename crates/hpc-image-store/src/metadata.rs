@@ -1,5 +1,8 @@
 use crate::{Error, LocalRef, Result, Sha256Digest};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::path::PathBuf;
+
+const REF_METADATA_VERSION: u64 = 4;
 
 /// Store format marker. Read using `from_json` to check its version.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -104,9 +107,16 @@ pub enum Acquisition {
         requested_reference: String,
         resolved_digest: Sha256Digest,
     },
+    /// Provenance for the immediate source of a store-to-store copy.
+    Copy {
+        /// Canonical source store path at acquisition time, for provenance only.
+        source_store: PathBuf,
+        requested_reference: String,
+        resolved_digest: Sha256Digest,
+    },
 }
 
-/// Ref schema version 3. Older development envelopes are not migrated.
+/// Ref schema version 4. Older development envelopes are not migrated.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct RefMetadata {
     version: u64,
@@ -128,7 +138,7 @@ impl RefMetadata {
         notes: Option<String>,
     ) -> Self {
         Self {
-            version: 3,
+            version: REF_METADATA_VERSION,
             local_ref,
             stored_root,
             content,
@@ -147,7 +157,7 @@ impl RefMetadata {
         notes: Option<String>,
     ) -> Self {
         Self {
-            version: 3,
+            version: REF_METADATA_VERSION,
             local_ref,
             acquisition: Acquisition::Pull {
                 requested_reference,
@@ -163,7 +173,7 @@ impl RefMetadata {
         self.version
     }
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
-        check_version(bytes, "ref", 3)?;
+        check_version(bytes, "ref", REF_METADATA_VERSION)?;
         #[derive(Deserialize)]
         struct Fields {
             local_ref: LocalRef,
@@ -178,7 +188,7 @@ impl RefMetadata {
             source,
         })?;
         let metadata = Self {
-            version: 3,
+            version: REF_METADATA_VERSION,
             local_ref: fields.local_ref,
             stored_root: fields.stored_root,
             content: fields.content,
@@ -200,6 +210,15 @@ impl RefMetadata {
         {
             return Err(Error::InvalidTransfer(
                 "pull provenance disagrees with the stored root".into(),
+            ));
+        }
+        if let Acquisition::Copy {
+            resolved_digest, ..
+        } = &metadata.acquisition
+            && resolved_digest != &metadata.stored_root
+        {
+            return Err(Error::InvalidTransfer(
+                "copy provenance disagrees with the stored root".into(),
             ));
         }
         Ok(metadata)

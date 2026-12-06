@@ -1,5 +1,5 @@
 use crate::{
-    Error, LocalRef, RefMetadata, Sha256Digest, Store, StoreConfig, StoreMetadata,
+    Acquisition, Error, LocalRef, RefMetadata, Sha256Digest, Store, StoreConfig, StoreMetadata,
     layout::{DIRECTORIES, INIT_PENDING, INIT_TEMP},
     locks::{Mode, Operation},
 };
@@ -974,7 +974,7 @@ fn permission_cases() {
 }
 
 #[test]
-fn format_two_preserves_schema_three_and_rejects_old_stores_without_changes() {
+fn format_two_uses_schema_four_and_rejects_old_stores_without_changes() {
     use crate::test_snapshot::snapshot;
     let fixture = crate::test_support::MutationFixture::new();
     let handle = &fixture.store;
@@ -989,7 +989,7 @@ fn format_two_preserves_schema_three_and_rejects_old_stores_without_changes() {
         RefMetadata::from_json(&fs::read(fixture.original_raw.join("metadata.json")).unwrap())
             .unwrap()
             .version(),
-        3
+        4
     );
     assert_eq!(
         fs::read_dir(handle.layout.root().join("locks"))
@@ -1015,6 +1015,66 @@ fn format_two_preserves_schema_three_and_rejects_old_stores_without_changes() {
             assert_eq!(snapshot(handle.layout.root()), before, "{operation:?}");
         }
     }
+}
+
+#[test]
+fn copy_metadata_round_trips_and_rejects_a_different_provenance_digest() {
+    let directory = tempfile::tempdir().unwrap();
+    let source_store = fs::canonicalize(directory.path()).unwrap().join("missing");
+    let requested_reference = "Registry.EXAMPLE:05000/team/tool:Release_1";
+    let mut metadata = RefMetadata::new(LocalRef::new("local:tag").unwrap(), digest());
+    metadata.acquisition = Acquisition::Copy {
+        source_store: source_store.clone(),
+        requested_reference: requested_reference.into(),
+        resolved_digest: metadata.stored_root.clone(),
+    };
+    let mut json = serde_json::to_value(&metadata).unwrap();
+    assert_eq!(json["version"], 4);
+    assert_eq!(
+        json["acquisition"],
+        serde_json::json!({
+            "kind": "copy",
+            "source_store": source_store,
+            "requested_reference": requested_reference,
+            "resolved_digest": metadata.stored_root,
+        })
+    );
+    assert_eq!(
+        RefMetadata::from_json(&serde_json::to_vec(&json).unwrap()).unwrap(),
+        metadata
+    );
+
+    json["acquisition"]["resolved_digest"] =
+        serde_json::json!(format!("sha256:{}", "f".repeat(64)));
+    assert!(matches!(
+        RefMetadata::from_json(&serde_json::to_vec(&json).unwrap()),
+        Err(Error::InvalidTransfer(reason))
+            if reason == "copy provenance disagrees with the stored root"
+    ));
+}
+
+#[test]
+fn reading_a_schema_three_ref_rejects_and_preserves_it() {
+    let fixture = crate::test_support::MutationFixture::new();
+    let path = fixture.original_raw.join("metadata.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    metadata["version"] = serde_json::json!(3);
+    fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+    let before = crate::test_snapshot::snapshot(fixture.store.layout.root());
+    let guard = fixture.store.prepare(Operation::Export).unwrap();
+    assert!(matches!(
+        crate::refs::read(&guard, &fixture.target),
+        Err(Error::UnsupportedVersion {
+            kind: "ref",
+            version: 3
+        })
+    ));
+    assert_eq!(
+        crate::test_snapshot::snapshot(fixture.store.layout.root()),
+        before
+    );
 }
 
 #[test]

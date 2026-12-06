@@ -324,7 +324,7 @@ fn dockerhub_alpine_smoke() {
     assert!(!inventory.has_errors());
     assert_eq!(inventory.entries.len(), 1);
     let metadata = inventory.entries[0].metadata.as_ref().unwrap();
-    assert_eq!(metadata.version(), 3);
+    assert_eq!(metadata.version(), 4);
     assert!(
         matches!(&metadata.acquisition,Acquisition::Pull{requested_reference,resolved_digest} if requested_reference=="docker.io/library/alpine:3.23" && resolved_digest==&metadata.stored_root)
     );

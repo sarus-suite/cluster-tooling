@@ -215,7 +215,7 @@ fn pull_pins_tag_once_builds_provenance_and_checks_locally() {
                 .is_none()
         );
         let metadata = fixture.metadata();
-        assert_eq!(metadata.version(), 3);
+        assert_eq!(metadata.version(), 4);
         assert_eq!(metadata.notes.as_deref(), Some("retained notes"));
         assert!(
             matches!(metadata.acquisition,Acquisition::Pull{requested_reference,resolved_digest} if requested_reference==SOURCE && resolved_digest==fixture.root)

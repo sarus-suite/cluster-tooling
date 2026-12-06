@@ -45,7 +45,7 @@ store/
 ├── raw_images/raw-<id>/            # Complete underlying image record
 │   ├── oci-layout
 │   ├── index.json                 # Exactly one selected root descriptor
-│   ├── metadata.json              # Ref metadata schema 3
+│   ├── metadata.json              # Ref metadata schema 4
 │   └── blobs/                     # Empty real directory
 ├── tmp/operation-<id>/             # Private acquisition staging
 │   ├── layout/
@@ -97,7 +97,8 @@ identity or alias. Cached fields never replace authoritative OCI reachability.
 Notes and provenance may be irreplaceable operational metadata; CAS objects alone
 cannot reconstruct deleted names and history.
 
-Store format 2 and ref metadata schema 3 are separate from document versions.
+Store format 2, ref metadata schema 4, and mutation snapshot version 2 are
+separate from document versions.
 Unsupported versions are rejected without migration or automatic deletion.
 
 ## Selectors and local lookup
@@ -388,7 +389,7 @@ before another operation proceeds. An unresolved recovery blocks that operation.
 The temporary `.pending-mutation-next.json` can coexist with the active snapshot
 while preparing a replacement snapshot of the same mutation.
 
-The versioned snapshot carries the operation and ref identities, expected old
+Mutation snapshot version 2 carries the operation and ref identities, expected old
 and intended new pointer identities, private staging, owned and reused objects, retired raw
 images and their dependency declarations, and namespace-directory ownership.
 Paths are derived from validated identities and recognized tree-member names. The
