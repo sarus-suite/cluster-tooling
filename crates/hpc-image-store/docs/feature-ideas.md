@@ -6,6 +6,16 @@ to be considered for design and implementation in the store.
 It does not constitute a roadmap nor a commitment about the features
 and their timelines.
 
+## Align destination naming across acquisitions
+
+Revisit whether `Store::import()` and `Store::pull()` should follow the
+[copy naming policy](hpc-image-store-copy-design.md#3-literal-selector-and-destination-semantics).
+Today, import and pull accept an explicit digest-only destination when the
+source has an explicit digest and generate a tag from that source digest.
+Consider requiring a tag on every explicit destination and generating a tag
+only when the caller omits the destination for a digest-only source. Review
+library and CLI callers that rely on the current behavior before changing it.
+
 ## Align existence with digest-reference resolution
 
 Consider making `Store::exists()` require the same readable identity as

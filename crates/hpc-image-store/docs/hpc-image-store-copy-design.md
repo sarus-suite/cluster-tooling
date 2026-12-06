@@ -79,8 +79,8 @@ The storage library continues to interpret `ImageSelector` literally. It must no
 Reuse existing `ImageSelector`, `LocalRef`, inventory selection and `acquisition_destination()` rules (extend the operation-specific error handling as needed):
 
 - A source selector is `name[:tag][@sha256:digest]`, with at least a tag or a valid full digest. A digest overrides a tag and selects a committed stored root in the same literal repository. Do not resolve by config digest, original acquisition digest, or provenance.
-- The effective destination selector is the supplied destination, or the source selector if omitted. Retain its tag if present. Otherwise derive the destination tag from the first 12 hexadecimal characters of the *explicit source digest*. A digest discovered by resolving a source tag does not supply a generated tag.
-- An explicit destination digest is accepted as syntactically valid selector input, discarded for naming and matching, and returned in `ignored_destination_digest`. It is not an assertion of copied content and cannot supply the generated tag. The source root, not the destination digest, determines content identity.
+- An explicit destination must include a tag. If it also includes a digest, use the destination tag, ignore the digest and return it in `ignored_destination_digest`. An explicit destination digest is not an assertion of copied content and cannot be used to automatically generate a destination tag. The selected source root determines content identity.
+- When the destination is omitted, use the supplied source name and tag. For a digest-only source, derive the destination tag from the first 12 hexadecimal characters of that digest.
 - A source containing both tag and digest selects by digest but retains the supplied tag for default destination naming. Do not substitute the actual selected local tag for the requested naming selector.
 
 `D` and `E` below stand for full 64-character hexadecimal digests; `first12(D)` is the first 12 characters of D.
@@ -90,9 +90,9 @@ Reuse existing `ImageSelector`, `LocalRef`, inventory selection and `acquisition
 | `analysis/tool:release` | omitted | `analysis/tool:release` |
 | `analysis/tool:release` | `base:stable` | `base:stable` |
 | `analysis/tool@sha256:D` | omitted | `analysis/tool:first12(D)` |
-| `analysis/tool@sha256:D` | `base@sha256:E` | `base:first12(D)`; report ignored E |
+| `analysis/tool@sha256:D` | `base@sha256:E` | Error. An explicit destination requires a tag. |
 | `analysis/tool:release` | `base:stable@sha256:E` | `base:stable`; report ignored E |
-| `analysis/tool:release` | `base@sha256:E` | Error: no tag or explicit source digest for naming |
+| `analysis/tool:release` | `base@sha256:E` | Error. An explicit destination requires a tag. |
 | `analysis/tool:old@sha256:D` | omitted | `analysis/tool:old`; select content by D |
 
 Source selection and source wrapper validation must occur under the retained source guard, using the same policy as export. Reject unsupported roots (including indexes); the per-ref OCI layout's `index.json` wrapper is not itself a multi-platform stored image. No fallback to a registry or alternate ref on failure beyond existing selector resolution rules.
@@ -105,7 +105,7 @@ Use the explicit initialization API introduced by the provisioner branch. `requi
 
 Preparation before retaining the operational pair:
 
-1. Validate selector naming, transfer context and applicable OCI path representability before storage mutations. Reuse the existing path and context validation policies. Store paths are anchored by `StoreConfig`; do not impose sarusctl's absolute/UTF-8 CLI policy on the general store API. Check the paths actually passed to the OCI transport for the existing `:` limitation. Validate the canonical source path's JSON representability before beginning a destination mutation (see section 7).
+1. Validate selector naming, transfer context and the configured paths' OCI `:` restriction before setup. `StoreConfig` anchors relative paths. Check the canonical OCI paths and the canonical source path's JSON representability before beginning a destination mutation (see sections 6 and 7).
 2. Require an initialized source with `source_store.require_initialized()`. Propagate missing or incomplete source initialization as an error. Never initialize the source.
 3. Call `self.require_initialized()` for the destination. Initialize only on `Error::MissingStore(_)` or `Error::InitializationIncomplete { .. }`, using `self.initialize()`. Propagate other errors. Do not attempt to adopt or repair unexpected contents or unsupported formats. A subsequent operational preparation validates initialization again; an additional readiness check is not necessary for correctness.
 4. After initialization, both store roots and their permanent lock files exist. Establish identity and order as described below. No source guard is held during destination initialization, and no operational guard is retained during preliminary identity inspection.
@@ -114,7 +114,7 @@ The immediate destination parent must already be prepared according to the exist
 
 ### 4.2 Store identity and ordering
 
-Preserve existing path validity rules. In particular, validate each endpoint through existing initialization/path checks before canonicalization; a store root that is itself a symlink must not be accepted by first resolving it to its target. Do not broaden symlink permissions for internal paths. Use the configured/anchored paths for actual store operations. Canonical paths are used for identity, ordering and descriptive source provenance, not as a replacement that bypasses path validation.
+Validate each configured endpoint through existing initialization and path checks before canonicalization. These checks reject symlinks at the store root and in protected internal paths. Use the configured paths for setup, locks, recovery, staging, and publication. Use canonical paths for identity, ordering, descriptive source provenance, and the verified Skopeo arguments described in section 6.
 
 For each existing store, determine:
 
@@ -165,7 +165,7 @@ If the wrapper process dies while Skopeo survives, both store locks must remain 
 After preparation, reuse the existing storage workflow:
 
 1. Select the source ref with `inventory::select()` under the retained source guard, read it using `refs::read()`, and require a supported single OCI manifest as export does. Pin the selected authoritative root and committed raw-image layout for the operation. Reuse export's wrapper and root checks; do not introduce a full preliminary integrity scan.
-2. Derive/check the destination ref using existing acquisition naming and `refs::check_destination()` under the exclusive destination guard. Validate Skopeo capabilities before beginning a destination mutation. Require `--preserve-digests`, `--src-shared-blob-dir`, and `--dest-shared-blob-dir`; reuse capability probing. No fallback to weaker capabilities or forced conversion.
+2. Derive/check the destination ref using existing acquisition naming and `refs::check_destination()` under the exclusive destination guard. Verify each canonical root's permanent lock file against its held descriptor. Resolve the selected raw layout, source shared-blob directory, and destination `tmp` through the configured paths and check that they match their expected locations under those roots. Check the canonical raw layout and staging parent for `:`. Before beginning the destination mutation, probe Skopeo for `--preserve-digests`, `--src-shared-blob-dir`, and `--dest-shared-blob-dir`.
 3. Start a recorded destination acquisition with `Mutation::begin()` and a new copy mutation kind. Obtain its existing private `AcquisitionStage` (layout and shared blob directory).
 4. Invoke Skopeo synchronously with both lock descriptors, conceptually:
 
@@ -178,7 +178,7 @@ After preparation, reuse the existing storage workflow:
        "oci:$STAGING_LAYOUT"
    ```
 
-   The source shared-blob directory is the parent of the source `blobs/sha256` CAS directory, as in export. The destination shared-blob directory is the private staging blob directory, as in import/pull. No Skopeo writes into either live CAS, no platform overrides or `--all`, no Podman. Use the existing inherited tool environment/policy and transfer error conventions; no registry fallback.
+   Pass the verified canonical source paths and build the destination arguments by appending the recorded stage's relative paths to the verified canonical `tmp`. This avoids a different interpretation of an ancestor symlink followed by `..` during Skopeo path cleaning. The source shared-blob directory is the parent of the source `blobs/sha256` CAS directory, as in export. The destination shared-blob directory is the private staging blob directory, as in import/pull. No Skopeo writes into either live CAS, no platform overrides or `--all`, no Podman. Use the existing inherited tool environment/policy and transfer error conventions; no registry fallback.
 5. Once all producer writers have stopped, use `acquired_content()` to validate the staged single root, supported dependency declarations and derived metadata. Require the resulting root digest to equal the pinned source root, independently of Skopeo's preservation flag. Reuse the existing staged object validation and dependency rules; no new full hashing requirement or weaker validation path. Reject mismatched or unsupported staged content before publication intent or live CAS insertion.
 6. Build the destination metadata as specified below, complete the stage with `AcquisitionStage::complete()`, publish through `Mutation::publish()`, and finish through `Mutation::finish()`. Use existing immutable CAS insertion, same-filesystem hard links *within the destination*, atomic ref publication, directory syncs, replacement safety and reclamation. Do not write or link into the source. Do not optimize transfer by exposing the live destination CAS to Skopeo.
 7. Return `CopyReport` only after durable completion; release both guards. Propagate tool errors, mutation context and potentially visible namespace changes as existing acquisition operations do. Never roll back a committed ref to conceal a post-publication failure.

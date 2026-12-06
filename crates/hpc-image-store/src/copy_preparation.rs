@@ -9,6 +9,7 @@ pub(crate) struct PreparedCopy<'a> {
     pub(crate) source_guard: StoreGuard<'a>,
     pub(crate) destination_guard: StoreGuard<'a>,
     pub(crate) canonical_source: PathBuf,
+    pub(crate) canonical_destination: PathBuf,
 }
 
 pub(crate) fn prepare<'a>(source: &'a Store, destination: &'a Store) -> Result<PreparedCopy<'a>> {
@@ -51,6 +52,7 @@ pub(crate) fn prepare<'a>(source: &'a Store, destination: &'a Store) -> Result<P
         source_guard,
         destination_guard,
         canonical_source,
+        canonical_destination,
     })
 }
 

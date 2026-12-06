@@ -86,7 +86,7 @@ pub struct ContentMetadata {
     /// OCI ImageID: the digest of the completed image's configuration JSON.
     pub config_digest: Sha256Digest,
     pub platform: Platform,
-    /// Cached creation time selected during import or pull: the first valid,
+    /// Cached creation time selected during acquisition: the first valid,
     /// non-epoch RFC 3339 value from config `created`, the manifest's
     /// `org.opencontainers.image.created` annotation, or the config's matching
     /// label. If none qualifies, retains the original config value. Listing
@@ -160,6 +160,29 @@ impl RefMetadata {
             version: REF_METADATA_VERSION,
             local_ref,
             acquisition: Acquisition::Pull {
+                requested_reference,
+                resolved_digest: stored_root.clone(),
+            },
+            stored_root,
+            content,
+            acquired_at_unix_seconds,
+            notes,
+        }
+    }
+    pub(crate) fn new_copy(
+        local_ref: LocalRef,
+        stored_root: Sha256Digest,
+        content: ContentMetadata,
+        acquired_at_unix_seconds: u64,
+        source_store: PathBuf,
+        requested_reference: String,
+        notes: Option<String>,
+    ) -> Self {
+        Self {
+            version: REF_METADATA_VERSION,
+            local_ref,
+            acquisition: Acquisition::Copy {
+                source_store,
                 requested_reference,
                 resolved_digest: stored_root.clone(),
             },

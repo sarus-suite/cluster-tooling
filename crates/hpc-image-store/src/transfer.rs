@@ -219,6 +219,14 @@ pub(crate) fn acquisition_destination(
     destination: Option<&ImageSelector>,
     operation: Operation,
 ) -> Result<LocalRef> {
+    if matches!(operation, Operation::CopyDestination)
+        && let Some(destination) = destination.filter(|selector| selector.tag().is_none())
+    {
+        return Err(Error::InvalidCopyDestination {
+            source_selector: source.to_string(),
+            destination: destination.to_string(),
+        });
+    }
     let effective = destination.unwrap_or(source);
     let tag = match effective.tag() {
         Some(tag) => tag,

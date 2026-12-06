@@ -12,7 +12,7 @@ extern crate self as hpc_image_store;
 compile_error!("hpc-image-store currently supports Linux only");
 
 mod check;
-#[allow(dead_code)] // Used by the public copy operation in Stage 4.
+mod copy;
 mod copy_preparation;
 mod error;
 mod exists;
@@ -52,6 +52,7 @@ mod subprocess;
 mod transfer;
 
 pub use check::{CheckDiagnostic, CheckEntry, CheckReport, CheckScope, CheckStatus};
+pub use copy::{CopyContext, CopyOptions, CopyReport};
 pub use error::{Error, NamespaceChange, Result};
 pub use identity::{ImageSelector, LocalRef, Sha256Digest};
 pub use inventory::{

@@ -7,7 +7,7 @@ Follow the [copy implementation plan](hpc-image-store-copy-implementation-plan.m
 | 1. Share transfer preparation and extend lock inheritance | Complete |
 | 2. Build the internal copy preparation helper | Complete |
 | 3. Add copy metadata and destination-local recovery | Complete |
-| 4. Implement `Store::copy_from()` end to end | Pending |
+| 4. Implement `Store::copy_from()` end to end | Complete |
 | 5. Verify real transfers and interrupted recovery | Pending |
 | 6. Expose copy in the low-level CLI | Pending |
 | 7. Verify the crate and record the final results | Pending |
@@ -104,3 +104,70 @@ check was skipped. The broader runtime suite, strict
 Clippy, crate-wide formatting, and rustdoc remain scheduled for Stage 7.
 Stage 3 has no unresolved issues. Stage 4 will construct copy metadata and
 start destination records through `Store::copy_from()`.
+
+## Stage 4 — 6 December 2026
+
+Implemented in the working tree on `hpc-store-copy` from `77336bc`.
+`Store::copy_from()` prepares both endpoints, pins the committed source, and
+runs Skopeo with both operation locks and private destination staging. It
+checks the staged manifest against the pinned digest, builds fresh ref
+metadata with immediate copy provenance, and reports success after durable
+publication and cleanup.
+
+The six focused tests cover literal naming, replacement and reclamation,
+metadata and notes, and failures before and after recording starts. The
+controlled Skopeo substitute checks both inherited descriptors and the
+transfer arguments. Failure tests verify that rejected staged content leaves
+the destination record in the acquiring phase and preserves the existing ref
+and live CAS. During test development, the initial test helper lacked the
+source argument. A subsequent run exposed a malformed fixture that needed to
+be restored before seeding another ref and an assertion that expected the
+field name in the graph error. The corrected gate passed.
+
+| Command | Result |
+| --- | --- |
+| `cargo test --locked -p hpc-image-store --lib copy::tests` | 6 passed |
+| `cargo check --locked -p hpc-image-store` | Passed |
+| `git diff --check` | Passed |
+
+The changed Rust files passed this format check:
+
+```sh
+rustfmt --check --edition 2024 --config skip_children=true \
+  crates/hpc-image-store/src/{copy,error,lib,metadata,transfer}.rs \
+  crates/hpc-image-store/src/copy/tests.rs
+```
+
+Stage 4 has no unresolved issues. Stage 5 covers real Skopeo transfers and
+interrupted recovery. Stage 6 covers CLI tests. The broader suite, strict
+Clippy, crate-wide formatting, and rustdoc remain scheduled for Stage 7.
+
+The copy naming rule was refined during Stage 4 review. Every explicit
+destination requires a tag. A digest-only source supplies a generated tag
+only when the destination is omitted. The focused copy tests passed again
+(6 passed), and `cargo test --locked -p hpc-image-store --lib naming` passed
+all 5 copy, import, and pull naming tests.
+
+Stage 4 review also found that Skopeo 1.18.0 can collapse `alias/..` before
+following the symlink. Local OCI fixtures reproduced both a source read and
+destination layout and blob writes at the lexically shortened paths.
+Copy now verifies the canonical roots against the held lock descriptors and
+checks the source layout, shared blobs, and destination staging parent
+before beginning the mutation. Skopeo receives canonical paths for both
+endpoints. The new regressions exercise aliases with decoy stores and a
+colon in the canonical path on either endpoint.
+
+| Command | Result |
+| --- | --- |
+| `cargo test --locked -p hpc-image-store --lib copy::tests` | 8 passed |
+| `cargo test --locked -p hpc-image-store --lib copy_preparation` | 7 passed, 1 ignored subprocess helper |
+| `cargo check --locked -p hpc-image-store` | Passed |
+| `git diff --check HEAD` | Passed |
+
+The changed Rust files passed this format check:
+
+```sh
+rustfmt --check --edition 2024 --config skip_children=true \
+  crates/hpc-image-store/src/{copy,copy_preparation,locks}.rs \
+  crates/hpc-image-store/src/copy/tests.rs
+```
