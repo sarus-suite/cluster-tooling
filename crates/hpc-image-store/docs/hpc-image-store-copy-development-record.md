@@ -9,7 +9,7 @@ Follow the [copy implementation plan](hpc-image-store-copy-implementation-plan.m
 | 3. Add copy metadata and destination-local recovery | Complete |
 | 4. Implement `Store::copy_from()` end to end | Complete |
 | 5. Verify real transfers and interrupted recovery | Complete |
-| 6. Expose copy in the low-level CLI | Pending |
+| 6. Expose copy in the low-level CLI | Complete |
 | 7. Verify the crate and record the final results | Pending |
 
 ## Baseline
@@ -209,3 +209,34 @@ Stage 5 has no unresolved issues. The tests ran on a local filesystem.
 Cross-node locking and crash durability on Lustre and VAST require deployment
 validation. The crate-wide sweep remains scheduled for Stage 7. Stage 6 is
 next and adds the low-level CLI command and its tests.
+
+## Stage 6 — 6 December 2026
+
+Implemented in the working tree on `hpc-store-copy` from `ca6757b`.
+The CLI now exposes `Store::copy_from()` with literal selectors, replacement,
+notes, and human or JSON output. An explicit `--platform` is a usage error
+before either store is prepared. The user guide includes default-name and
+renamed copy examples and explains how to interpret failures after publication.
+
+The CLI tests use a controlled Skopeo executable to transfer a synthetic
+manifest and config from the source store and verify that a dummy Podman
+executable is never invoked. The unprivileged cleanup test verifies that both
+output modes report possible publication on stderr with status 1 and empty
+stdout. Destination listing then recovers and retains the ref with the source
+path unavailable.
+
+| Command | Result |
+| --- | --- |
+| `cargo test --locked -p hpc-image-store --test cli` | 36 passed, 1 ignored unprivileged worker entry point. Its owning test exercised the unprivileged cases. |
+| `git diff --check` | Passed |
+
+The changed Rust files passed this format check:
+
+```sh
+rustfmt --check --edition 2024 --config skip_children=true \
+  crates/hpc-image-store/src/main.rs crates/hpc-image-store/tests/cli.rs
+```
+
+Stage 6 has no unresolved issues. These CLI checks ran on a local filesystem
+with a controlled transfer tool. Stage 5 records real Skopeo transfer results.
+Stage 7 is next and covers the crate-wide checks and validation summary.

@@ -8,11 +8,11 @@ the [library guide](library-guide.md) covers Rust callers.
 
 ## Tools and storage context
 
-Import requires local Podman and Skopeo. Export and registry pull require Skopeo
-only. List, check, exists, resolve, and remove invoke neither tool. Import and
-export inherit your local containers-storage configuration, environment, driver,
-and user namespace. The library does not change that configuration or select
-another driver. Remote Podman contexts are unsupported.
+Import requires local Podman and Skopeo. Export, registry pull, and store-to-store
+copy require Skopeo only. List, check, exists, resolve, and remove invoke neither
+tool. Import and export inherit your local containers-storage configuration,
+environment, driver, and user namespace. The library does not change that
+configuration or select another driver. Remote Podman contexts are unsupported.
 
 Run directly in your normal local context. If the tools report that an existing
 rootless user namespace is required, use the same context through this fallback:
@@ -23,7 +23,7 @@ podman unshare hpc-image-store --store /scratch/me/images import localhost/tool:
 
 `--skopeo PATH` and `--podman PATH` select executables. Skopeo must support the
 required shared-blob options, platform flags when selected, and digest
-preservation for registry pull and every export.
+preservation for registry pull, export, and store-to-store copy.
 
 ## Import and export
 
@@ -135,6 +135,36 @@ CPU variants are not detected. These defaults can differ from Skopeo defaults.
 An index used for selection is neither stored nor retained as a lookup alias.
 If a pull uses a different destination repository, subsequent local lookup uses
 that destination's literal repository name.
+
+## Copy between stores
+
+```sh
+hpc-image-store --store /project/images copy \
+    --from-store /scratch/images analysis/tool:release
+hpc-image-store --store /project/images --json copy \
+    --from-store /scratch/images analysis/tool:release analysis/tool:stable \
+    --replace --notes 'Validated for project use'
+```
+
+`--store` selects the destination and `--from-store` selects the source. Both
+paths must be accessible from the same host and identify distinct stores.
+The source must already be initialized. Copy can initialize a missing or empty
+destination beneath a prepared immediate parent. It preserves the committed
+manifest digest and stores the content independently in the destination.
+Use `--skopeo PATH` to select the executable. Copy uses the stored platform and
+rejects `--platform` before preparing either store.
+
+Copy interprets names literally. A digest selects the stored root within the
+source repository and takes precedence over the supplied tag for selection.
+If you omit the destination, copy uses the supplied source name and tag.
+For a digest-only source, copy uses the first 12 hexadecimal digits of the
+digest as the tag. An explicit destination requires a tag. If it also includes
+a digest, copy reports the ignored digest on stderr, including with `--json`.
+
+Use `--replace` to replace an existing destination ref. The destination
+inherits the source notes unless you pass `--notes`. Use `--notes ''` to
+override the inherited notes with an empty string. On success, copy prints
+the committed ref and stored root, or a JSON report with `--json`.
 
 ## Inventory and checking
 
@@ -287,11 +317,12 @@ The silent `exists` command and the `resolve` command use the presence/error
 statuses described above. JSON results go to stdout, with diagnostics, skips,
 and warnings on stderr. Tools' output is captured so it cannot corrupt JSON.
 A store-preparation or selector-resolution failure may occur before any
-JSON report exists. Successful import and pull finish durable cleanup and
-reclamation. Their cleanup failures return status 1
-and contextual stderr diagnostics, with no success text or JSON report. A ref
-can already be visible when an error occurs; subsequent operations first finish
-recorded recovery. Recovery does not retry a pull or contact the registry. A
+JSON report exists. Successful import, pull, and copy finish durable cleanup
+and reclamation. Their cleanup failures return status 1 and contextual stderr
+diagnostics, with no success text or JSON report. A ref can already be visible
+when an error occurs. Subsequent operations first finish recorded recovery.
+Copy recovery takes place in the destination and can finish even if the source
+is unavailable. Recovery does not retry a pull or contact the registry. A
 separately requested pull resolves its source normally.
 
 | Symptom | Action |

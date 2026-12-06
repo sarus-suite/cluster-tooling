@@ -1,14 +1,14 @@
 use clap::CommandFactory;
 use clap::{Parser, Subcommand, ValueEnum};
 use hpc_image_store::{
-    CheckScope, ImageSelector, ImportOptions, LocalRef, Platform, PullContext, PullOptions, Store,
-    StoreConfig, TransferContext, presentation,
+    CheckScope, CopyContext, CopyOptions, ImageSelector, ImportOptions, LocalRef, Platform,
+    PullContext, PullOptions, Store, StoreConfig, TransferContext, presentation,
 };
 use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    about = "Import, pull, export, list, check, resolve, test existence and remove images from a filesystem OCI store"
+    about = "Import, pull, copy, export, list, check, resolve, test existence and remove images in filesystem OCI stores"
 )]
 struct Cli {
     #[arg(long)]
@@ -69,6 +69,22 @@ enum Action {
         /// Override registry TLS verification; omit to inherit registry configuration.
         #[arg(long, num_args = 0..=1, default_missing_value = "true", require_equals = true)]
         tls_verify: Option<bool>,
+    },
+    /// Copy one committed image from another store, preserving its digest.
+    Copy {
+        /// Initialized source store path. --store selects the destination store.
+        #[arg(long, value_name = "PATH")]
+        from_store: PathBuf,
+        /// Stored name[:tag][@sha256:digest]. A digest overrides the tag within this repository.
+        source: ImageSelector,
+        /// Destination defaults to the source name and tag, or uses the digest's first 12 hex digits as the tag for a digest-only source. An explicit destination requires a tag. Copy ignores its digest.
+        destination: Option<ImageSelector>,
+        /// Replace an existing destination ref.
+        #[arg(long)]
+        replace: bool,
+        /// Override inherited source notes.
+        #[arg(long)]
+        notes: Option<String>,
     },
     Export {
         /// Stored name[:tag][@sha256:digest]; a digest overrides the tag within this repository.
@@ -174,7 +190,7 @@ fn execute(cli: Cli) -> hpc_image_store::Result<bool> {
             )?;
             if let Some(digest) = &report.ignored_destination_digest {
                 eprintln!(
-                    "hpc-image-store: notice: ignoring import destination digest {digest}; {} names the completed stored root {}",
+                    "hpc-image-store: notice: ignored import destination digest {digest}; {} names the completed stored root {}",
                     report.local_ref, report.stored_root
                 );
             }
@@ -216,7 +232,7 @@ fn execute(cli: Cli) -> hpc_image_store::Result<bool> {
             )?;
             if let Some(digest) = &report.ignored_destination_digest {
                 eprintln!(
-                    "hpc-image-store: notice: ignoring pull destination digest {digest}; {} names the completed stored root {}",
+                    "hpc-image-store: notice: ignored pull destination digest {digest}; {} names the completed stored root {}",
                     report.local_ref, report.stored_root
                 );
             }
@@ -230,6 +246,38 @@ fn execute(cli: Cli) -> hpc_image_store::Result<bool> {
                     "Pulled {} as {} ({} bytes)",
                     report.local_ref, report.stored_root, report.content.size_bytes
                 );
+            }
+        }
+        Action::Copy {
+            from_store,
+            source,
+            destination,
+            replace,
+            notes,
+        } => {
+            let source_store = Store::new(StoreConfig::new(from_store)?);
+            let report = store.copy_from(
+                &source_store,
+                &source,
+                destination.as_ref(),
+                &CopyContext {
+                    skopeo: context.skopeo,
+                },
+                &CopyOptions { replace, notes },
+            )?;
+            if let Some(digest) = &report.ignored_destination_digest {
+                eprintln!(
+                    "hpc-image-store: notice: ignored copy destination digest {digest}. {} names the completed stored root {}",
+                    report.local_ref, report.stored_root
+                );
+            }
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).expect("report serialization")
+                );
+            } else {
+                println!("Copied {} as {}", report.local_ref, report.stored_root);
             }
         }
         Action::Export {
@@ -310,6 +358,9 @@ fn main() {
             usage_error("--digests requires Podman formatting");
         }
     }
+    if matches!(&cli.command, Action::Copy { .. }) && cli.platform.is_some() {
+        usage_error("--platform is not supported with copy");
+    }
     match execute(cli) {
         Ok(true) => (),
         Ok(false) => std::process::exit(1),
@@ -318,6 +369,7 @@ fn main() {
                 error,
                 hpc_image_store::Error::InvalidImportDestination { .. }
                     | hpc_image_store::Error::InvalidPullDestination { .. }
+                    | hpc_image_store::Error::InvalidCopyDestination { .. }
             ) {
                 usage_error(error);
             }

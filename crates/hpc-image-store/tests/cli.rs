@@ -21,12 +21,27 @@ elif a[-1].startswith('oci:'):
         digest = hashlib.sha256(data).hexdigest()
         (blobs / digest).write_bytes(data)
         return {'digest': 'sha256:' + digest, 'size': len(data)}
-    config = blob(b'{"os":"linux","architecture":"amd64","rootfs":{"type":"layers","diff_ids":[]}}')
-    config['mediaType'] = 'application/vnd.oci.image.config.v1+json'
-    manifest = blob(json.dumps({'schemaVersion':2, 'config':config, 'layers':[]}).encode())
-    manifest['mediaType'] = 'application/vnd.oci.image.manifest.v1+json'
+    if a[-2].startswith('oci:'):
+        source_layout = pathlib.Path(a[-2][4:])
+        source_blobs = pathlib.Path(a[a.index('--src-shared-blob-dir') + 1]) / 'sha256'
+        index = json.loads((source_layout / 'index.json').read_text())
+        manifest = index['manifests'][0]
+        manifest_bytes = (source_blobs / manifest['digest'].split(':')[1]).read_bytes()
+        parsed = json.loads(manifest_bytes)
+        assert parsed['layers'] == []
+        config = parsed['config']
+        assert blob((source_blobs / config['digest'].split(':')[1]).read_bytes())['digest'] == config['digest']
+        assert blob(manifest_bytes)['digest'] == manifest['digest']
+        if marker := os.getenv('HPC_TEST_COPY_MARKER'):
+            pathlib.Path(marker).touch()
+    else:
+        config = blob(b'{"os":"linux","architecture":"amd64","rootfs":{"type":"layers","diff_ids":[]}}')
+        config['mediaType'] = 'application/vnd.oci.image.config.v1+json'
+        manifest = blob(json.dumps({'schemaVersion':2, 'config':config, 'layers':[]}).encode())
+        manifest['mediaType'] = 'application/vnd.oci.image.manifest.v1+json'
+        index = {'schemaVersion':2, 'manifests':[manifest]}
     (layout / 'oci-layout').write_text('{"imageLayoutVersion":"1.0.0"}')
-    (layout / 'index.json').write_text(json.dumps({'schemaVersion':2, 'manifests':[manifest]}))
+    (layout / 'index.json').write_text(json.dumps(index))
     if os.getenv('HPC_TEST_DENY_CLEANUP') == 'remove':
         layout.chmod(0o500)
     elif os.getenv('HPC_TEST_DENY_CLEANUP') == 'sync':
@@ -69,12 +84,16 @@ fn invalid_implicit_import_destination_is_usage_failure() {
 
 #[test]
 fn command_help_describes_optional_destinations() {
-    for (action, positional) in [("import", "[DESTINATION]"), ("export", "[DESTINATION]")] {
+    for action in ["import", "export", "copy"] {
         let output = cli().args([action, "--help"]).output().unwrap();
         assert!(output.status.success());
         let help = String::from_utf8(output.stdout).unwrap();
-        assert!(help.contains(positional), "{help}");
+        assert!(help.contains("[DESTINATION]"), "{help}");
         assert!(help.contains("defaults to the source"), "{help}");
+        if action == "copy" {
+            assert!(help.contains("--from-store <PATH>"), "{help}");
+            assert!(help.contains("requires a tag"), "{help}");
+        }
     }
 }
 
@@ -119,6 +138,7 @@ fn help_is_successful_and_lists_implemented_commands() {
     assert!(help.contains("list") && help.contains("remove"));
     assert!(help.contains("check"));
     assert!(help.contains("pull"));
+    assert!(help.contains("copy"));
     assert!(help.contains("exists"));
     assert!(!help.contains("prune"));
     assert!(!help.contains("--storage-driver"));
@@ -341,10 +361,13 @@ impl InventoryFixture {
         self.directory.path().join("store")
     }
     fn command(&self) -> Command {
+        self.command_for(&self.root())
+    }
+    fn command_for(&self, root: &std::path::Path) -> Command {
         let mut command = cli();
         command
             .arg("--store")
-            .arg(self.root())
+            .arg(root)
             .arg("--podman")
             .arg(self.directory.path().join("podman"))
             .arg("--skopeo")
@@ -376,6 +399,228 @@ impl InventoryFixture {
         assert!(output.status.success());
         serde_json::from_slice(&output.stdout).unwrap()
     }
+}
+
+#[test]
+fn copy_usage_errors_leave_both_stores_untouched() {
+    let fixture = InventoryFixture::new();
+    let source = fixture.root();
+    let destination = fixture.directory.path().join("destination");
+    let before = snapshot(&source);
+    let digest_only = format!("renamed@sha256:{}", "b".repeat(64));
+    for (has_store, has_from_store, platform_before, arguments, diagnostic) in [
+        (false, true, false, vec!["tool:t"], "--store"),
+        (true, false, false, vec!["tool:t"], "--from-store"),
+        (true, true, false, vec![], "<SOURCE>"),
+        (true, true, false, vec!["tool"], "invalid image selector"),
+        (true, true, false, vec!["tool:t", "renamed@"], "invalid"),
+        (
+            true,
+            true,
+            false,
+            vec!["tool:t", &digest_only],
+            "requires a tag",
+        ),
+        (
+            true,
+            true,
+            true,
+            vec!["tool:t"],
+            "--platform is not supported",
+        ),
+        (
+            true,
+            true,
+            false,
+            vec!["tool:t", "--platform", "linux/amd64"],
+            "--platform is not supported",
+        ),
+    ] {
+        let mut command = cli();
+        if has_store {
+            command.arg("--store").arg(&destination);
+        }
+        if platform_before {
+            command.args(["--platform", "linux/amd64"]);
+        }
+        command.arg("copy");
+        if has_from_store {
+            command.arg("--from-store").arg(&source);
+        }
+        let output = command.args(arguments).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(stderr.contains(diagnostic), "{stderr}");
+        assert_eq!(snapshot(&source), before);
+        assert!(!destination.exists());
+    }
+}
+
+#[test]
+fn copy_cli_preserves_literal_names_reports_and_notes() {
+    use std::fs;
+
+    let fixture = InventoryFixture::uninitialized();
+    let source = fixture.root();
+    let destination = fixture.directory.path().join("destination");
+    let repository = "registry.example:5000/analysis/tool";
+    let source_ref = format!("{repository}:Release");
+    let output = fixture
+        .command()
+        .args([
+            "import",
+            "source:tag",
+            &source_ref,
+            "--notes",
+            "source notes",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let inventory = fixture.report();
+    let source_entry = &inventory["entries"][0];
+    let root = source_entry["stored_root"].as_str().unwrap();
+    let short_root = &root.strip_prefix("sha256:").unwrap()[..12];
+    let ignored = format!("sha256:{}", "b".repeat(64));
+    let podman_marker = fixture.directory.path().join("podman-called");
+    let skopeo_marker = fixture.directory.path().join("skopeo-copy-called");
+    // Overwrite the fixture's executable while preserving its permissions.
+    fs::write(
+        fixture.directory.path().join("podman"),
+        "#!/bin/sh\ntouch \"$HPC_TEST_PODMAN_MARKER\"\nexit 99\n",
+    )
+    .unwrap();
+    let copy = |json: bool| {
+        let mut command = fixture.command_for(&destination);
+        if json {
+            command.arg("--json");
+        }
+        command
+            .arg("copy")
+            .arg("--from-store")
+            .arg(&source)
+            .env("HPC_TEST_PODMAN_MARKER", &podman_marker)
+            .env("HPC_TEST_COPY_MARKER", &skopeo_marker);
+        command
+    };
+    for (json, selector, explicit_destination, expected_ref) in [
+        (false, source_ref.clone(), None, source_ref.clone()),
+        (
+            true,
+            format!("{repository}:Old@{root}"),
+            None,
+            format!("{repository}:Old"),
+        ),
+        (
+            true,
+            format!("{repository}@{root}"),
+            None,
+            format!("{repository}:{short_root}"),
+        ),
+        (
+            false,
+            source_ref.clone(),
+            Some(format!("renamed:Human@{ignored}")),
+            "renamed:Human".into(),
+        ),
+        (
+            true,
+            source_ref.clone(),
+            Some(format!("renamed:Json@{ignored}")),
+            "renamed:Json".into(),
+        ),
+    ] {
+        let mut command = copy(json);
+        command.arg(&selector);
+        if let Some(destination) = &explicit_destination {
+            command.arg(destination);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        if json {
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(report["local_ref"], expected_ref);
+            assert_eq!(report["stored_root"], root);
+            assert_eq!(report["content"], source_entry["metadata"]["content"]);
+            assert_eq!(
+                report["ignored_destination_digest"],
+                serde_json::json!(explicit_destination.as_ref().map(|_| &ignored))
+            );
+        } else {
+            assert_eq!(
+                std::str::from_utf8(&output.stdout).unwrap(),
+                format!("Copied {expected_ref} as {root}\n")
+            );
+        }
+        if explicit_destination.is_some() {
+            let notice = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                notice.contains("ignored copy destination digest"),
+                "{notice}"
+            );
+            assert!(notice.contains(&ignored), "{notice}");
+        } else {
+            assert!(output.stderr.is_empty(), "{output:?}");
+        }
+    }
+    assert!(skopeo_marker.is_file());
+    assert!(!podman_marker.exists());
+
+    let destination_notes = || {
+        let output = fixture
+            .command_for(&destination)
+            .args(["--json", "list"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let inventory: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        inventory["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["local_ref"] == "renamed:Json")
+            .unwrap()["metadata"]["notes"]
+            .clone()
+    };
+    assert_eq!(destination_notes(), "source notes");
+    let collision = copy(true)
+        .args([&source_ref, "renamed:Json"])
+        .output()
+        .unwrap();
+    assert_eq!(collision.status.code(), Some(1), "{collision:?}");
+    assert!(collision.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&collision.stderr).contains("reference already exists"));
+    assert_eq!(destination_notes(), "source notes");
+    for notes in ["Validated for project use", ""] {
+        let output = copy(true)
+            .args([&source_ref, "renamed:Json", "--replace", "--notes", notes])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(destination_notes(), notes);
+    }
+    assert!(!podman_marker.exists());
+}
+
+#[test]
+fn copy_with_missing_source_is_an_operational_error() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("missing-source");
+    let destination = temporary.path().join("destination");
+    let output = cli()
+        .arg("--store")
+        .arg(&destination)
+        .args(["--json", "copy", "--from-store"])
+        .arg(&source)
+        .arg("tool:t")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("missing-source"));
+    assert!(!source.exists());
+    assert!(!destination.exists());
 }
 
 #[test]
@@ -798,6 +1043,9 @@ fn exercise_cleanup_failure() {
     assert_ne!(unsafe { libc::geteuid() }, 0);
     exercise_exists_permissions();
     exercise_list_initialization_permissions();
+    for json in [false, true] {
+        exercise_copy_cleanup_failure(json);
+    }
     for (json, failure) in [
         (false, "remove"),
         (true, "remove"),
@@ -808,6 +1056,49 @@ fn exercise_cleanup_failure() {
         exercise_pull_cleanup_failure(json, failure);
         exercise_remove_cleanup_failure(json, failure);
     }
+}
+
+fn exercise_copy_cleanup_failure(json: bool) {
+    let fixture = InventoryFixture::new();
+    let destination = fixture.directory.path().join("destination");
+    let mut command = fixture.command_for(&destination);
+    if json {
+        command.arg("--json");
+    }
+    let output = command
+        .args(["copy", "--from-store"])
+        .arg(fixture.root())
+        .args(["tool:t", "copied:t"])
+        .env("HPC_TEST_DENY_CLEANUP", "remove")
+        .output()
+        .unwrap();
+    restore_staging_permissions(&destination);
+    assert_published_cleanup_failure(&destination, &output);
+    let pointer = destination
+        .join("refs")
+        .join(
+            hpc_image_store::LocalRef::new("copied:t")
+                .unwrap()
+                .encoded_path(),
+        )
+        .join("ref");
+    assert!(pointer.is_symlink());
+    std::fs::rename(
+        fixture.root(),
+        fixture.directory.path().join("unavailable-source"),
+    )
+    .unwrap();
+    let listed = cli()
+        .arg("--store")
+        .arg(&destination)
+        .args(["--json", "list"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(listed.stderr.is_empty(), "{listed:?}");
+    let inventory: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(inventory["entries"][0]["local_ref"], "copied:t");
+    assert_cleanup_complete(&destination);
 }
 
 fn exercise_remove_cleanup_failure(json: bool, failure: &str) {
@@ -1039,7 +1330,7 @@ fn import_digest_notices_keep_json_clean_and_invalid_naming_is_usage_failure() {
             String::from_utf8_lossy(&output.stderr)
         );
         let notice = String::from_utf8_lossy(&output.stderr);
-        assert!(notice.contains("ignoring import destination digest") && notice.contains(&digest));
+        assert!(notice.contains("ignored import destination digest") && notice.contains(&digest));
         if json {
             let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(report["ignored_destination_digest"], digest);
