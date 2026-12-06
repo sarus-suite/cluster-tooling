@@ -39,6 +39,11 @@ pub(crate) fn prepare<'a>(source: &'a Store, destination: &'a Store) -> Result<P
     } else {
         (destination_endpoint, source_endpoint)
     };
+    #[cfg(test)]
+    crate::fsutil::checkpoint(
+        "copy-preparation.before-operational-locks",
+        first.config().root(),
+    )?;
     let first_guard = first.prepare_with_lock_identity(first_role, Some(first_lock))?;
     #[cfg(test)]
     crate::fsutil::checkpoint("copy-preparation.first-prepared", first.config().root())?;
