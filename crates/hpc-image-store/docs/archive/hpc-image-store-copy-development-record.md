@@ -1,6 +1,10 @@
 # Store-to-store image copy development record
 
-Follow the [copy implementation plan](hpc-image-store-copy-implementation-plan.md) and its stage gates. The [copy design](hpc-image-store-copy-design.md) defines the feature behavior.
+> Historical development record. See the [architecture](../architecture.md)
+> for current behavior and the [validation guide](../validation.md) for maintained checks.
+
+This record follows the [copy implementation plan](hpc-image-store-copy-implementation-plan.md)
+and [copy design](hpc-image-store-copy-design.md).
 
 | Stage | Status |
 | --- | --- |
@@ -10,7 +14,7 @@ Follow the [copy implementation plan](hpc-image-store-copy-implementation-plan.m
 | 4. Implement `Store::copy_from()` end to end | Complete |
 | 5. Verify real transfers and interrupted recovery | Complete |
 | 6. Expose copy in the low-level CLI | Complete |
-| 7. Verify the crate and record the final results | Pending |
+| 7. Verify the crate and record the final results | Complete |
 
 ## Baseline
 
@@ -240,3 +244,49 @@ rustfmt --check --edition 2024 --config skip_children=true \
 Stage 6 has no unresolved issues. These CLI checks ran on a local filesystem
 with a controlled transfer tool. Stage 5 records real Skopeo transfer results.
 Stage 7 is next and covers the crate-wide checks and validation summary.
+
+## Stage 7 verification
+
+On 7 December 2026, ran the crate-wide sweep on `hpc-store-copy` at
+`d1f5106` with the Stage 7 guide edits. The local Linux x86-64 runner used
+Rust and Cargo 1.99.1, Skopeo 1.18.0, and Podman 5.4.2. The copy fixtures
+used local temporary directories. The Podman round trip used the test's
+disposable overlay storage.
+
+| Command | Result |
+| --- | --- |
+| `cargo check --locked -p hpc-image-store` | Passed |
+| `cargo test --locked -p hpc-image-store` | Passed. See the target counts below. |
+| `cargo clippy --locked -p hpc-image-store --all-targets -- -D warnings` | Exit 101. Stopped on 114 lint errors in the unchanged `raster` dependency, consistent with the baseline. |
+| `cargo fmt -p hpc-image-store -- --check` | Passed. The baseline trailing whitespace in `src/provisioner.rs` was already gone. |
+| `RUSTDOCFLAGS="-D warnings" cargo doc --locked -p hpc-image-store --no-deps` | Passed. The generated guide links to the copy method, types, and recovery error. |
+| `git diff --check` | Passed |
+| `cargo clippy --locked -p hpc-image-store --all-targets --no-deps -- -D warnings` | Initially flagged `chunks_exact(2)` in the copy metadata test. Passed after switching to `as_chunks`. |
+| `cargo test --locked -p hpc-image-store --lib copy` | Passed after the lint correction. 27 passed, 2 worker entry points ignored. |
+
+| Full runtime target | Passed | Ignored |
+| --- | ---: | ---: |
+| Library | 246 | 8 |
+| CLI binary unit tests | 0 | 0 |
+| CLI integration | 36 | 1 |
+| Image service provisioning | 11 | 0 |
+| Image service removal | 5 | 0 |
+| Real Podman/Skopeo round trip | 1 | 0 |
+| Controlled registry | 5 | 1 |
+| Doctests | 8 | 0 |
+
+The first test attempt could not open the configured Cargo build lock in
+the restricted sandbox. It passed with build-cache and runtime access. The
+library and CLI worker entry points were invoked by their owning tests. The
+live Docker Hub smoke test remained ignored as an opt-in check.
+
+The sweep confirmed foreign-architecture digest preservation and onward copy
+after source removal, both lock orders and concurrent opposite-direction copies,
+surviving-child lock inheritance, destination recovery without the source, and
+CLI naming, JSON, and post-publication errors. The local alias tests exercise
+canonical path equality and lock identity through a hard link. Cross-node locking,
+visibility, filesystem primitives, and crash durability on Lustre and VAST
+require deployment-site testing.
+
+The maintained guides now describe the verified feature. This record, the
+design, and the implementation plan are archived with the stage history intact.

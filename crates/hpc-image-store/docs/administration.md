@@ -28,13 +28,14 @@ to crates.io. There is no service or daemon to install.
 | --- | --- |
 | Import | Local Podman and Skopeo using the same containers-storage context |
 | Pull | Skopeo, registry connectivity, and any required authentication/trust configuration |
+| Copy | Skopeo and two distinct stores accessible from the same host |
 | Export | Skopeo and the destination containers-storage context |
 | List, check, exists, resolve, remove | No Podman or Skopeo invocation |
 
 The library checks Skopeo capabilities rather than enforcing a numeric version
-floor: shared-blob support, platform flags when requested, and preservation for
-pull/export are required. See the [validation guide](validation.md) for versions
-used in local tests.
+floor: shared-blob support, platform flags when requested, and manifest
+preservation are required for pull, export, and copy.
+See the [validation guide](validation.md) for versions used in local tests.
 
 ## Prepare a store location
 
@@ -55,6 +56,8 @@ Import, pull, and list initialize missing or empty stores and recover recognized
 interrupted setup. Exists, resolve, remove, export, and check require completed setup;
 they create no root or lock bookkeeping and do not recover pending initialization.
 List therefore creates persistent structure even when it returns an empty inventory.
+Copy requires an initialized source and can initialize or resume recognized setup
+for its destination beneath an already prepared immediate parent.
 
 Setup uses recognized empty directories, `.store-init.json`, and the empty regular
 `.store-init-pending` file. The pending file is persisted before publication of
@@ -71,6 +74,12 @@ permissions are preserved; Skopeo creates blob files inside private directories.
 The store relies on cooperating processes under one owner, not protection from
 that owner's direct modification. Keep published blobs immutable and preserve
 the permanent `locks/store.lock` identity.
+
+For image copies, all concurrent clients must agree on the canonical path
+names of the involved stores, including on different hosts. These names determine lock
+acquisition order. Different mount aliases can give clients different orderings.
+The library attempts to rule out copies to the same store, canonicalizing
+paths and checking the device and inode of the store lock files.
 
 The current versions are store format 2, ref metadata schema 4, and mutation
 snapshot version 2. The store preserves entries when it rejects an unsupported
@@ -108,7 +117,7 @@ addressed by Skopeo's OCI transport for transfers.
 Budget temporary space for an entire acquisition even if the final content is
 already shared. Newly linked staged files share storage with CAS files, while
 duplicate transfers of existing CAS objects consume separate temporary space
-until cleanup. Successful import, pull, and their replacements durably finish
+until cleanup. Successful import, pull, copy, and their replacements durably finish
 staging cleanup and reclaim unused superseded content. Successful removal also
 durably reclaims unused recorded content and empty namespace tails, preserving
 shared objects and longer names. Unrecorded remnants still consume space.

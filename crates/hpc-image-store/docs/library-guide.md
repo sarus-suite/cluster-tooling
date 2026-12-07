@@ -21,17 +21,19 @@ let digest = Sha256Digest::new(format!("sha256:{}", "a".repeat(64)))?;
 Constructing the configuration and handle does not change the filesystem.
 A relative store path is resolved against the current working directory when
 the configuration is constructed. Import, pull, and export perform their own
-store preparation and locking, so callers do not need to coordinate those steps.
+store preparation and locking, as does copy across its two endpoints.
 All operations finish pending recorded recovery during preparation. Shared
 queries may temporarily require exclusive access for this prerequisite, then
 retry under their normal shared lock. A clean preparation performs no content
 graph traversal. Unrecorded remnants are not automatically recovered.
 
-Import, pull, and remove record their complete mutation lifecycle. Import, pull,
+Import, pull, copy, and remove record their complete mutation lifecycle. Import, pull,
 and list may initialize a missing or empty store beneath an already prepared
 parent and recover recorded interrupted setup. List returns a complete empty
 inventory for a newly initialized store. Remove, exists, resolve, export, and check require
 completed initialization and never create a missing root or resume setup.
+Copy can initialize or resume setup for its destination and requires completed
+initialization at the source.
 
 Initialization records pending setup separately from image mutations. A failed
 attempt returns without an internal retry loop; retry through import, pull, or
@@ -110,10 +112,10 @@ unreadable declarations are preserved and rejected before publication. Damaged
 cached metadata alone does not prevent reclamation. Import does not repair
 external damage or reclaim unrelated unrecorded content.
 
-Completed import and pull acquisitions validate their staged dependency
+Completed import, pull, and copy acquisitions validate their staged dependency
 declarations with recovery's parser before publication. Unsupported objects,
 including subject/artifact-bearing manifests, are rejected while private.
-For both acquisitions this returns acquiring-phase `Error::Recovery` context and allows
+This returns acquiring-phase `Error::Recovery` context and allows
 later preparation to clean abandoned staging without changing a committed ref.
 
 Inventory and removal need no transfer context. Formatters only turn a collected
@@ -179,6 +181,48 @@ superseded content. Replacement follows import's safety policy: the old pointer
 and authoritative dependencies must be readable and supported; display metadata
 is not used to authorize reclamation. There is no cleanup-warning report field
 or shared warning type.
+
+## Copying between stores
+
+```no_run
+use hpc_image_store::{CopyContext, CopyOptions, ImageSelector, Store, StoreConfig};
+
+let source_store = Store::new(StoreConfig::new("/scratch/me/images")?);
+let destination_store = Store::new(StoreConfig::new("/project/images")?);
+let source = ImageSelector::new("analysis/tool:release")?;
+let destination = ImageSelector::new("analysis/tool:stable")?;
+let report = destination_store.copy_from(
+    &source_store,
+    &source,
+    Some(&destination),
+    &CopyContext::default(),
+    &CopyOptions::default(),
+)?;
+println!("{} {}", report.local_ref, report.stored_root);
+# Ok::<(), hpc_image_store::Error>(())
+```
+
+[`Store::copy_from`] copies a single committed image from a
+different,
+initialized `Store` location. It interprets selectors literally.
+A source digest takes precedence over a tag and selects the stored
+root within that repository. With no destination selector, copy uses the
+requested source name and tag. For a digest-only source it uses the first 12
+hexadecimal digits as the tag. Every explicit destination needs a tag.
+If it also includes a digest, copy reports it in
+`CopyReport::ignored_destination_digest`.
+
+[`CopyContext`] selects the Skopeo executable and defaults to `skopeo`.
+[`CopyOptions`] defaults to rejecting collisions, including refs with the
+same digest, and inheriting source notes. Set `replace: true` to allow
+replacement or supply `notes: Some(...)` to override the notes, including
+with an empty string.
+
+[`CopyReport`] contains the committed destination ref, stored root digest,
+content metadata, and any ignored destination digest. Success includes durable
+publication and cleanup. An [`Error::Recovery`] can report that the ref may
+already be visible. Later destination operations finish recorded recovery
+independently of the source.
 
 ## Observing image existence
 
@@ -291,7 +335,7 @@ the library does not provide migration features or fallbacks.
 Acquisition provenance is descriptive and never a lookup
 alias.
 
-Import and pull cache image creation time in [`ContentMetadata::created`]. They
+Import, pull, and copy cache image creation time in [`ContentMetadata::created`]. They
 use the first valid RFC 3339 timestamp other than the Unix epoch from the OCI
 config's top-level `created`, the manifest's `org.opencontainers.image.created`
 annotation, or the matching label under `config.Labels`, in that order. If none

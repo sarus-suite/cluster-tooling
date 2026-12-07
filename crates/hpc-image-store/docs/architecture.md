@@ -14,7 +14,7 @@ repair, deep check, or migration of existing stores.
 
 The synchronous library owns storage behavior, preparation, locking, transfers,
 and typed diagnostics. The CLI parses arguments and presents library
-reports. Its eight commands are `import`, `pull`, `export`, `list`, `check`,
+reports. Its commands are `import`, `pull`, `copy`, `export`, `list`, `check`,
 `exists`, `resolve`, and `remove`. Presentation code formats collected reports
 without opening the store.
 
@@ -80,7 +80,7 @@ counts unique manifest, configuration, and layer objects, excluding wrapper
 files. It is neither Podman's unpacked size nor an estimate of removal savings;
 shared content prevents summing ref sizes into total store use.
 
-Import and pull cache creation time in `ContentMetadata::created`. If the config's
+Import, pull, and copy cache creation time in `ContentMetadata::created`. If the config's
 top-level `created` is missing, is invalid timestamp text, or denotes the Unix
 epoch, try the manifest's `org.opencontainers.image.created` annotation, then the
 matching label under the image config's `config.Labels`. Use the first valid
@@ -93,7 +93,12 @@ acquired content.
 Import provenance records the requested source and containers-storage image ID.
 Pull records the requested registry selector and resolved manifest digest, which
 must equal the stored root. An index used for selection supplies no retained
-identity or alias. Cached fields never replace authoritative OCI reachability.
+identity or alias.
+Copy records the immediate source's canonical path, the literal requested selector,
+and the resolved digest. The digest must equal the stored root. The path is
+descriptive provenance, independent of lookup and recovery. Copy records a new
+acquisition time and inherits the source notes unless the caller supplies an
+override. Cached fields never replace authoritative OCI reachability.
 Notes and provenance may be irreplaceable operational metadata; CAS objects alone
 cannot reconstruct deleted names and history.
 
@@ -103,7 +108,7 @@ Unsupported versions are rejected without migration or automatic deletion.
 
 ## Selectors and local lookup
 
-Import, pull, export, single-image check, existence, and digest-reference resolution accept
+Import, pull, copy, export, single-image check, existence, and digest-reference resolution accept
 `name[:tag][@digest]`, requiring a repository and at least one of tag or digest.
 Names follow the upstream named-reference grammar with path-safety restrictions.
 Repository paths are lowercase; domains may retain uppercase letters and numeric
@@ -131,6 +136,12 @@ that fallback. Digests in explicit acquisition destinations are ignored and
 reported; they neither name nor constrain stored content. Conflicts require
 explicit replacement, including when generated tags collide.
 
+Copy requires a tag on every explicit destination and reports any accompanying
+digest as ignored. With no destination, copy keeps the literal requested source
+name and tag, or generates a tag from the first 12 hexadecimal digits of a
+digest-only source. A source digest takes precedence for selection even when
+the requested tag supplies the default destination name.
+
 Export defaults its destination to the supplied source selector verbatim, not
 the chosen local ref or acquisition metadata. Destination digests are passed to
 Skopeo for enforcement. Removal is deliberately different: it accepts only an
@@ -141,6 +152,10 @@ explicit tagged ref and rejects every digest-bearing selector.
 Constructing `StoreConfig` anchors a relative path to the current working
 directory. Constructing `Store` performs no filesystem access. Import, pull, and
 list can initialize a missing or empty store; there is no `init` command.
+Copy first checks that the source is initialized. It bootstraps a missing or
+empty destination or resumes recognized destination setup before acquiring the
+operational lock pair. The source setup check releases its guard before
+destination bootstrap.
 Remove, export, checking, existence, and digest-reference resolution require
 an initialized store and never create a missing root or resume setup.
 
@@ -203,13 +218,14 @@ recovery under exclusive access, as described below.
 
 ## Coordination and process lifetime
 
-Every operation retains the single store guard throughout selection and all use
-of persistent content. There are no per-ref lock files or guards.
+Operations retain the guard for each store throughout selection and all use
+of its persistent content. There are no per-ref lock files or guards.
 
 | Operation | Store lock |
 | --- | --- |
 | Import, pull, remove | Exclusive |
 | Export, existence, resolution, list, check | Shared (list uses exclusive access for required setup) |
+| Store-to-store copy | Shared on the source, exclusive on the destination |
 | Pending mutation recovery | Exclusive |
 
 Shared readers coexist. Writers serialize across all names and exclude readers.
@@ -224,22 +240,32 @@ warning to stderr every 30 seconds, and timing out after five minutes. The
 deadline covers acquisition attempts, not filesystem opens or subsequent work.
 Tests use short internal thresholds. Timeouts never remove lock files.
 
-Parent descriptors are close-on-exec. Immediately before a Skopeo copy, the
-child clears that flag only on the operation's single store descriptor. It
-inherits the same locked open-file description, without an explicit unlock.
-If the wrapper dies during copying, surviving Skopeo retains the store lock until
-its descriptors close. It can finish private work but cannot publish a ref.
-Conflicting operations remain excluded during that lifetime; an orphan writer
-also excludes readers, while an orphan export permits other readers.
+Copy rejects equal canonical roots or equal device and inode identities for the
+permanent store locks. It acquires the operational pair in ascending native
+canonical path order regardless of copy direction, checking each newly opened
+lock descriptor against the inspected identity. Source recovery can release
+the shared guard, take exclusive access on that same store, and retry shared
+preparation. Recovery remains local to each endpoint and the first guard is
+released if preparation of the second fails. Concurrent clients must use
+consistent canonical names for each store across all participating hosts.
+Bounded lock waits remain in force.
+
+Parent descriptors are close-on-exec. The Skopeo transfer child clears that flag
+on the descriptors it needs, including both for store-to-store copy. It inherits
+the same locked open-file descriptions, which remain locked until their last
+descriptors close. If the wrapper dies, surviving Skopeo can finish private
+work, while ref publication requires the wrapper. In that interval copy
+excludes source writers and all competing destination operations.
 
 ## Transfers and platform policy
 
 The caller owns containers-storage configuration, environment, storage driver,
 and user namespace. The library neither reconstructs nor changes that context
 and does not launch `podman unshare`. Remote Podman contexts are unsupported.
-Import requires Podman and Skopeo; export and registry pull need only Skopeo.
+Import requires Podman and Skopeo. Export, registry pull, and store-to-store copy
+need only Skopeo.
 Capability checks require shared-blob options, platform flags when selected,
-and digest preservation for pull and every export.
+and digest preservation for pull, export, and copy.
 
 Import inspects the local source once with Podman. For a tag source, it copies
 the resulting complete image ID, preventing later tag movement from changing
@@ -280,14 +306,23 @@ unchanged and creates no coordination bookkeeping. Partial destination content
 belongs to containers-storage. A later import cannot promise reconstruction of
 an earlier registry representation.
 
+Copy pins a single committed manifest under the source guard. It checks that
+the transfer directories resolve to the expected locations beneath the roots
+identified by the held locks. Skopeo reads the canonical raw layout and source
+shared-blob directory and writes a private destination OCI layout and blob
+directory. The stored platform is preserved. Before publication intent or live
+CAS insertion, copy verifies that the staged root digest equals the pinned
+source digest. Publication links objects within the destination filesystem,
+leaving the destination independently usable after source removal.
+
 ## Publication and failure states
 
-Import and pull write only into private `tmp/operation-<id>/` staging, including
+Import, pull, and copy write only into private `tmp/operation-<id>/` staging, including
 Skopeo's destination shared-blob directory. Skopeo never writes into the live
 CAS. The producer stops writers and closes writable handles before completing
 the stage. Completion binds the selected descriptor, metadata, and object list
 to an explicit destination ref under the exclusive store guard. Before publication,
-import and pull validate the staged root and dependency declarations with the
+acquisitions validate the staged root and dependency declarations with the
 same dependency-only parser used by recovery. The validated dependency list
 supplies the objects to insert and their deduplicated size total. Unsupported
 fields such as `subject` and `artifactType`, invalid descriptor extensions,
@@ -313,15 +348,15 @@ public acquisition/export accepts manifests only. Existing CAS paths and
 same-size corruption are not rehashed. A published blob must never be modified
 through any remaining staging hard link.
 
-Destination conflicts require explicit replacement. Import and pull replacement
-require an existing entry to be a canonical confined pointer with a readable old wrapper
+Destination conflicts require explicit replacement. Acquisition replacement
+requires an existing entry to be a canonical confined pointer with a readable old wrapper
 index and supported, readable dependency declarations. A regular-file ref,
 malformed or escaping pointer, missing wrapper, or unreadable dependency graph
 is rejected before publication, preserving the old entry and content.
 Explicit replacement is not a repair facility. Cached metadata does not
 authorize reclamation and metadata damage alone does not prevent it.
 
-Import and pull record staging ownership before creating staging, then record
+Acquisitions record staging ownership before creating staging, then record
 live addition ownership and publication intent before CAS insertion. After durable
 publication, each uses the recorded recovery path below to reclaim unused retired
 raw images and objects, remove private staging, and durably clear the record.
@@ -329,7 +364,7 @@ Success means this entire lifecycle has finished; no later maintenance action is
 needed for the operation's recorded candidates. Other refs' shared objects and
 required namespace prefixes survive. Unrecorded remnants remain untouched.
 
-Import and pull failures after recording starts carry `Error::Recovery` context,
+Acquisition failures after recording starts carry `Error::Recovery` context,
 including transfer and stage-validation failures. The underlying typed cause is
 retained. Before publication, recovery abandons acquisition and preserves the
 old ref; after publication it finishes forward without restoring the old ref.
@@ -372,9 +407,12 @@ staged copies and hard links disappear during successful cleanup.
 
 ## Recorded mutations and automatic recovery
 
-Import, pull, and remove use the recorded mutation protocol. Operation
+Import, pull, copy, and remove use the recorded mutation protocol. Operation
 preparation automatically finishes pending recorded work. Import, pull, and list
-also handle pending setup. Unrecorded remnants remain in place.
+also handle pending setup, as does copy for its destination. The version 2
+copy mutation record belongs to the destination. Recovery uses destination
+state alone and can finish after the source store has been removed.
+Unrecorded remnants remain in place.
 
 `pending-mutation.json` is the durable snapshot of a mutation whose lifecycle
 has not yet finished. It exists during normal execution of a recorded mutation;
@@ -553,7 +591,7 @@ diagnostics and no stdout payload.
 
 ## Reclamation boundary
 
-Import, pull, replacement, and removal reclaim their unused recorded content
+Import, pull, copy, replacement, and removal reclaim their unused recorded content
 before success. Recovery finishes interrupted recorded work under the same
 exclusive store lock. There is no public prune API, maintenance command, or
 age-based reclamation policy.
@@ -567,7 +605,8 @@ cleanup.
 ## Source and evidence
 
 `store`, `initialization`, `layout`, and `locks` own preparation and coordination.
-`transfer`, `pull`, and `subprocess` own tool interactions. `staging`, `cas`, and
+`copy_preparation` prepares the two copy endpoints. `transfer`, `pull`, `copy`,
+and `subprocess` own tool interactions. `staging`, `cas`, and
 `refs` own publication. `mutation` and `recovery` own recorded operations and
 their preparation barrier. `discovery`, `inventory`, `inspection`, `graph`, `check`,
 and `exists` inspect committed identities and content. `main` and `presentation`
