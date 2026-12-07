@@ -7,7 +7,7 @@ and [feature design](image-service-copy-design.md).
 | --- | --- |
 | 1. Verify the Store prerequisite and normalization | Complete |
 | 2. Add the service API and endpoint routing | Complete |
-| 3. Verify the service boundary end to end | Pending |
+| 3. Verify the service boundary end to end | Complete |
 | 4. Verify and close out the crate | Pending |
 
 ## Stage 1 — Store prerequisite and normalization
@@ -69,3 +69,69 @@ The Stage 2 gate passed. Stage 3 is next and verifies successful copies across
 endpoint combinations, Store error propagation, and destination lock contention.
 The full crate suite, Clippy, crate-wide formatting, and strict rustdoc checks
 remain scheduled for the Stage 4 closeout.
+
+## Stage 3 — Verify the service boundary end to end
+
+Implemented and verified in the working tree on `image-service-copy` at
+`8a643029286f510ecddaf6d75ea970806fe1331e`.
+
+The service tests copy between real temporary stores using a controlled Skopeo
+fixture. They verify all three endpoint combinations, a configuration override,
+normalized selection and destination naming, and the committed digest and
+provenance. They also verify typed errors, explicit replacement, inherited and
+empty notes, and that copy invokes only local OCI transfer commands.
+
+An injected destination ref sync failure preserves the typed publication error.
+The test reads the published ref before recovery and verifies that a normal
+destination lookup completes recovery. Bounded worker tests verify that a
+cooperating runtime-store preparation waits through copy publication and cleanup,
+that held source and unrelated default provisioner locks permit the copy to
+proceed, and that transfer failure releases the destination provisioner lock.
+The service tests also cover immediate parent creation and rejection of missing
+ancestors.
+
+| Command | Result |
+| --- | --- |
+| `cargo test --locked -p hpc-image-store --lib provisioner` | 16 passed |
+| `cargo test --locked -p hpc-image-store --test image_service_provisioning --test image_service_removal` | 24 provisioning and 5 removal tests passed |
+| `cargo test --locked -p hpc-image-store --lib copy::lifecycle_tests` | 4 passed with Skopeo 1.18.0 |
+| `rustfmt --check --edition 2024 --config skip_children=true crates/hpc-image-store/src/provisioner.rs crates/hpc-image-store/tests/image_service_provisioning.rs crates/hpc-image-store/tests/support/image_service_tools.rs` | Passed |
+| `git diff --check` | Passed |
+
+The provisioning and Store lifecycle runners each ignored one subprocess
+entry point during ordinary discovery. The owning tests invoked those workers.
+The initial Cargo run needed a retry with write access to the configured build
+cache.
+
+The fixture is shared with `sarusctl`. The additional
+`cargo test --locked -p sarusctl --test pull` run passed 12 tests and failed
+`pull_validates_syntax_before_setup_and_rejects_invalid_store_paths`. The test
+expects a lock-open diagnostic for a parent that is a regular file. The service
+reports the invalid parent during validation. The same assertion failed on an
+archived copy of the starting revision with an isolated Cargo target directory,
+using the filter
+`cargo test --locked --target-dir /tmp/hpc-stage3-baseline.Q7Jnae/target -p sarusctl --test pull pull_validates_syntax_before_setup_and_rejects_invalid_store_paths -- --exact`.
+
+The Stage 3 gate passed. Stage 4 is next and includes the crate-wide checks,
+rustdoc and library guide updates, and the design example correction. The local
+tests verify coordination and recovery on one host. Cross-node visibility,
+locking, and crash durability on Lustre and VAST need deployment-site
+qualification. [Validation limits](validation.md#qualification-limits)
+
+### Lock test review follow-up
+
+The contention test now waits for Linux to report the preparation worker's
+blocked exclusive `flock` on the destination lock's device and inode before
+releasing Skopeo. In both copy outcomes the worker reports the result and waits
+for the parent to reopen the same lock, acquire it, and acknowledge the result.
+The parent holds its lock until the worker exits.
+
+The Stage 3 gate and scoped formatting check above passed again with the same
+counts. In a disposable checkout with an isolated Cargo target, the following
+checks failed as expected:
+
+| Injected fault | Command | Observed failure |
+| --- | --- | --- |
+| Bypass the lock in `prepare_runtime_store()` | `cargo test --locked --target-dir target -p hpc-image-store --test image_service_provisioning copy_holds_only_the_destination_provision_lock_during_transfer -- --exact` | The preparation hook ran while copy was paused. The preparation worker exited before the parent observed lock contention. |
+| Leak the copy guard after a successful transfer | `cargo test --locked --target-dir target -p hpc-image-store --test image_service_provisioning copy_holds_only_the_destination_provision_lock_during_transfer -- --exact` | The copy worker reported success, but the preparation worker stayed blocked until the deadline. |
+| Leak the copy guard after a failed transfer | `cargo test --locked --target-dir target -p hpc-image-store --test image_service_provisioning copy_releases_the_destination_provision_lock_after_a_transfer_failure -- --exact` | The parent's lock probe returned `WouldBlock` while the copy worker awaited acknowledgment. |
