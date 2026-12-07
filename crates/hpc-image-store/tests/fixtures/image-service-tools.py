@@ -6,6 +6,7 @@ import os
 import pathlib
 import sys
 import subprocess
+import time
 
 directory = pathlib.Path(os.environ["PULL_FIXTURE"])
 arguments = sys.argv[1:]
@@ -65,6 +66,54 @@ def fail(stage):
         sys.exit(19)
 
 
+def copy_oci():
+    assert len(arguments) == 8
+    assert arguments[:3] == ["copy", "--preserve-digests", "--src-shared-blob-dir"]
+    assert arguments[4] == "--dest-shared-blob-dir"
+    source = pathlib.Path(arguments[6].removeprefix("oci:"))
+    layout = pathlib.Path(arguments[7].removeprefix("oci:"))
+    source_blobs = pathlib.Path(arguments[3])
+    stage_blobs = pathlib.Path(arguments[5])
+    assert source.parent.name == "raw_images"
+    assert source_blobs == source.parent.parent / "blobs"
+    assert layout.name == "layout" and layout.parent.name.startswith("operation-")
+    assert layout.parent.parent.name == "tmp" and stage_blobs == layout.parent / "blobs"
+
+    if (directory / "pause-copy").exists():
+        (directory / "copy-ready").touch()
+        deadline = time.monotonic() + 30
+        while not (directory / "release-copy").exists():
+            assert time.monotonic() < deadline, "timed out waiting to release OCI copy"
+            time.sleep(0.005)
+    fail("copy")
+
+    for name in ["oci-layout", "index.json"]:
+        (layout / name).write_bytes((source / name).read_bytes())
+    root, = json.loads((source / "index.json").read_bytes())["manifests"]
+
+    def copy_blob(descriptor):
+        algorithm, digest = descriptor["digest"].split(":", 1)
+        blob = (source_blobs / algorithm / digest).read_bytes()
+        (stage_blobs / algorithm / digest).write_bytes(blob)
+        return blob
+
+    manifest = json.loads(copy_blob(root))
+    copy_blob(manifest["config"])
+    for layer in manifest["layers"]:
+        copy_blob(layer)
+
+
+if (
+    tool == "skopeo"
+    and arguments[:1] == ["copy"]
+    and len(arguments) >= 3
+    and all(argument.startswith("oci:") for argument in arguments[-2:])
+):
+    copy_oci()
+    print("captured transfer progress")
+    sys.exit(0)
+
+
 expected_reference_path = directory / "expected-reference"
 reference = os.getenv(
     "EXPECTED_REFERENCE",
@@ -81,6 +130,11 @@ podman_id = "b" * 64
 if tool == "hook":
     fail("hook")
     store = pathlib.Path(arguments[0])
+    if store == directory / "cooperating-runtime":
+        assert (directory / "release-copy").exists(), "hook ran while the transfer was paused"
+        assert not (directory / "destination" / "pending-mutation.json").exists(), (
+            "hook ran before copy finished publication and cleanup"
+        )
     store.mkdir(parents=True, exist_ok=True)
     store.chmod(0o750)
 elif tool == "skopeo":

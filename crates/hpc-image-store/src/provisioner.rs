@@ -772,6 +772,10 @@ impl ProvisionLock {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/image_service_tools.rs"]
+mod image_service_tools;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -789,6 +793,86 @@ mod tests {
         let mut permissions = std::fs::metadata(path).unwrap().permissions();
         permissions.set_mode(0o700);
         std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    #[test]
+    fn copy_preserves_published_ref_context_and_allows_recovery() {
+        use crate::{NamespaceChange, fsutil, oci, refs};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = provisioner_config(directory.path());
+        let tool = directory.path().join("skopeo");
+        super::image_service_tools::install(directory.path(), &tool, "skopeo");
+        let prepared = std::process::Command::new(&tool)
+            .args(["--prepare", "first"])
+            .output()
+            .unwrap();
+        assert!(prepared.status.success(), "{prepared:?}");
+        config.skopeo_path = tool.display().to_string();
+        let source = Store::new(StoreConfig::new(&config.hpc_image_store).unwrap());
+        let destination =
+            Store::new(StoreConfig::new(directory.path().join("destination")).unwrap());
+        let requested = "registry.example/image:release";
+        let digest = source
+            .pull(
+                &ImageSelector::new(requested).unwrap(),
+                None,
+                &PullContext {
+                    skopeo: tool,
+                    ..PullContext::default()
+                },
+                &PullOptions::default(),
+            )
+            .unwrap()
+            .stored_root;
+        std::fs::write(directory.path().join("calls"), "").unwrap();
+        let reference = LocalRef::new("docker.io/library/base:latest").unwrap();
+        let service = ImageService::new(&config).unwrap();
+
+        fsutil::fail_once("ref.destination-sync", libc::EIO);
+        let error = service
+            .copy_image(
+                requested,
+                Some("base"),
+                None,
+                Some(destination.config().root()),
+                &CopyOptions::default(),
+            )
+            .unwrap_err();
+
+        let ProvisionError::Store(Error::Recovery {
+            record_path,
+            reference: published,
+            phase: "intent",
+            change: Some(NamespaceChange::RefPublished),
+            source: cause,
+            ..
+        }) = error
+        else {
+            panic!("expected published-ref context: {error:?}");
+        };
+        assert_eq!(published.as_ref(), Some(&reference));
+        assert_eq!(record_path, destination.layout.pending_mutation());
+        assert!(record_path.is_file());
+        assert!(matches!(*cause, Error::Durability {
+            change: NamespaceChange::RefPublished, path, source, ..
+        } if path == destination.layout.ref_entry(&reference)
+            && source.raw_os_error() == Some(libc::EIO)));
+        let raw = refs::pointer_identity(&destination.layout, &reference)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            oci::single_root(&destination.layout.raw_image(&raw))
+                .unwrap()
+                .digest,
+            digest
+        );
+
+        let resolved = destination
+            .resolve(&ImageSelector::new(reference.as_str()).unwrap())
+            .unwrap();
+        assert_eq!(resolved, Some(format!("docker.io/library/base@{digest}")));
+        assert!(!record_path.exists());
     }
 
     #[test]
