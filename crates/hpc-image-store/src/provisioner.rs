@@ -570,7 +570,7 @@ fn provision_lock_path(store_root: &Path) -> ProvisionResult<PathBuf> {
 
 #[cfg(test)]
 mod normalization_tests {
-    use super::normalized_selector;
+    use super::{ParseError, ProvisionError, normalized_selector};
 
     #[test]
     fn image_service_applies_docker_compatible_reference_defaults() {
@@ -584,14 +584,39 @@ mod normalization_tests {
             ),
             ("quay.io/team/tool:1", "quay.io/team/tool:1".to_owned()),
             (
+                "registry.example:5000/team/tool",
+                "registry.example:5000/team/tool:latest".to_owned(),
+            ),
+            (
+                "registry.example:5000/team/tool:Release",
+                "registry.example:5000/team/tool:Release".to_owned(),
+            ),
+            (
                 &format!("alpine@{digest}"),
                 format!("docker.io/library/alpine@{digest}"),
+            ),
+            (
+                &format!("alpine:3.20@{digest}"),
+                format!("docker.io/library/alpine:3.20@{digest}"),
             ),
         ];
 
         for (input, expected) in cases {
             assert_eq!(normalized_selector(input).unwrap().as_str(), expected);
         }
+    }
+
+    #[test]
+    fn malformed_reference_returns_the_typed_parse_error() {
+        let input = "alpine:";
+        let error = normalized_selector(input).unwrap_err();
+        assert!(
+            matches!(&error, ProvisionError::InvalidReference {
+                reference,
+                source: ParseError::ReferenceInvalidFormat,
+            } if reference == input),
+            "unexpected error for {input:?}: {error:?}",
+        );
     }
 }
 
