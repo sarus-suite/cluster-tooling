@@ -125,6 +125,32 @@ impl<'a> ImageService<'a> {
     }
 
     /// Copy an image between distinct HPC image stores.
+    ///
+    /// Supply at least one of `from_store` or `to_store`. An omitted endpoint
+    /// uses the configured HPC store. The source must already be initialized.
+    ///
+    /// The service applies Docker-compatible normalization to `source` and any
+    /// supplied `destination` without contacting a registry. A bare name gets
+    /// the `latest` tag. Every explicit destination requires a tag after
+    /// normalization. If it also has a digest, the report records the ignored
+    /// digest. An omitted destination uses the normalized source name and tag,
+    /// or the first 12 hexadecimal digits as the tag for a digest-only source.
+    ///
+    /// The service holds the effective destination's provisioner lock while
+    /// [`Store::copy_from`] performs a local OCI transfer with the configured
+    /// Skopeo. Copy only updates persistent storage and performs no runtime
+    /// preparation. [`CopyOptions`] controls replacement and notes. The
+    /// returned [`CopyReport`] identifies the committed destination ref,
+    /// stored root digest, and content metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProvisionError::MissingCopyEndpoint`] if both endpoints are
+    /// omitted and [`ProvisionError::InvalidReference`] if a reference fails
+    /// Docker-compatible parsing. Store failures are preserved in
+    /// [`ProvisionError::Store`], including [`Error::InvalidCopyDestination`]
+    /// for an explicit digest-only destination. An [`Error::Recovery`] may
+    /// report that the destination ref is already visible.
     pub fn copy_image(
         &self,
         source: &str,

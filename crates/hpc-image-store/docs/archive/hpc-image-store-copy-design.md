@@ -8,7 +8,7 @@
 
 **Baseline:** `oci-cas-provisioner` at commit `39511a332e7bdd35e931b53d072bfb527eea2d6e`. The explicit `Store::require_initialized()` and `Store::initialize()` APIs from that branch are prerequisites. Reconcile this design with the actual implementation baseline if the branch evolves.
 
-This document defines the storage operation and its guarantees. It is intended as input to a component-scoped implementation plan, not as an implementation plan or authorization to modify code. The companion designs, `image-service-copy-design.md` and `sarusctl-image-copy-design.md`, specify the higher-level interfaces. The storage feature must work without either higher-level integration. Existing crate architecture and invariants remain in force except for the explicitly described extensions to multi-store coordination and acquisition metadata.
+This document defines the storage operation and its guarantees. It is intended as input to a component-scoped implementation plan, not as an implementation plan or authorization to modify code. The companion [ImageService copy design](image-service-copy-design.md) specifies the service interface. Application CLI integration is a separate follow-up. The storage feature must work without either higher-level integration. Existing crate architecture and invariants remain in force except for the explicitly described extensions to multi-store coordination and acquisition metadata.
 
 ## 1. Goal and scope
 

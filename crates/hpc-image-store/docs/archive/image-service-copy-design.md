@@ -1,12 +1,12 @@
 # ImageService: HPC image store copy orchestration
 
-**Status:** Consolidated feature design; implementation pending.
+**Status:** Implemented and verified locally. See the [development record](image-service-copy-development-record.md#stage-4--verify-and-close-out-the-crate).
 
 **Component:** The `ImageService` provisioner abstraction in `crates/hpc-image-store/src/provisioner.rs`.
 
 **Baseline:** `oci-cas-provisioner`, commit `39511a332e7bdd35e931b53d072bfb527eea2d6e`. Review the actual implementation baseline before planning if the branch has evolved.
 
-This document is intended as input to a component-scoped implementation plan. The storage operation is specified in `hpc-image-store-copy-design.md`; the application CLI is specified in `sarusctl-image-copy-design.md`. The storage feature is a prerequisite to this integration. This document defines the orchestration contract, not an alternative storage implementation or a plan to restructure the provisioner.
+The [Store copy design](hpc-image-store-copy-design.md) specifies the storage operation that this service uses. This document records the service orchestration contract. Application CLI integration is a separate follow-up.
 
 ## 1. Purpose and component boundary
 
@@ -101,7 +101,9 @@ Examples (D and E denote full 64-character hexadecimal digest values):
 | `alpine@sha256:D` | omitted | `docker.io/library/alpine@sha256:D` | None |
 | `alpine@sha256:D` | `base@sha256:E` | `docker.io/library/alpine@sha256:D` | `docker.io/library/base@sha256:E` |
 
-The Store retains its existing destination naming rules after normalization. It uses the explicit destination tag if present, otherwise the effective source tag if destination is omitted, otherwise derives a tag from the first 12 hexadecimal characters of an explicit source digest when the effective destination has no tag. An explicit destination digest is accepted but ignored and reported, not used as a content assertion or as a generated tag. The source's selected root is preserved. Thus in the last example the destination is `docker.io/library/base:first12(D)` and E is reported as ignored. A digest-only destination with no explicit source digest is invalid under the acquisition rules.
+Every explicit destination requires a tag after normalization. The last example returns `ProvisionError::Store(Error::InvalidCopyDestination { .. })` even though the source includes a digest. If the destination has both a tag and a digest, Store uses the tag and records the ignored digest in the report. The source's selected root is preserved.
+
+When the destination is omitted, Store uses the normalized source name and tag. For a digest-only source, it derives the tag from the first 12 hexadecimal digits of that digest.
 
 A bare destination name receives the normalizer's usual `latest` default; a digest-only destination does not. This is the expected distinction between the service's Docker-compatible interface and the Store's literal interface. A source with both a tag and digest selects by digest but uses the supplied tag for default destination naming.
 
@@ -149,7 +151,7 @@ The service exposes, rather than reimplements, these Store guarantees:
 
 - Source initialized and resolvable; missing images do not trigger pull. Destination can be initialized as needed. Both stores are distinct.
 - Copy one stored manifest with exact digest preservation, no platform selection, conversion or runtime activity.
-- Destination naming via existing acquisition policy; explicit destination digest accepted but ignored and reported.
+- An explicit destination requires a tag. Store reports any accompanying digest as ignored.
 - `replace` is false by default. Existing refs, including identical-content refs, require explicit replacement. Do not turn `RefExists` into a successful handoff as the cached-or-pull provisioning workflow sometimes does.
 - Notes inherited unless explicitly overridden through `CopyOptions.notes`. New acquisition metadata records the immediate copy (canonical source store path, normalized source selector, resolved manifest digest); no recursive lineage.
 - Independent destination content, durable publication, existing conservative replacement and recovery behavior. Success means the destination acquisition completed; errors may carry post-publication visibility context.

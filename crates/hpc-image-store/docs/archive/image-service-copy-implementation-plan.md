@@ -2,13 +2,13 @@
 
 ## Summary
 
-Add `ImageService::copy_image()` to copy one committed OCI image between distinct HPC image stores. The service selects the endpoints, normalizes references, and holds the destination provisioner lock. The existing `Store::copy_from()` performs the transfer and returns the committed result. Copy runs locally with the configured Skopeo and involves no registry or runtime activity. `sarusctl` integration is a separate follow-up. [Feature design](image-service-copy-design.md) · [Library guide](library-guide.md#copying-between-stores) · [Architecture](architecture.md)
+Add `ImageService::copy_image()` to copy one committed OCI image between distinct HPC image stores. The service selects the endpoints, normalizes references, and holds the destination provisioner lock. The existing `Store::copy_from()` performs the transfer and returns the committed result. Copy runs locally with the configured Skopeo and involves no registry or runtime activity. `sarusctl` integration is a separate follow-up. [Feature design](image-service-copy-design.md) · [Library guide](../library-guide.md#copying-between-stores) · [Architecture](../architecture.md)
 
-The planning baseline is `cbbb7b88857754e0dd78ad4bb33fe6f6a84c0c76`. The Store API and low-level CLI already implement copy. The agreed destination rule follows that implementation. Every explicit destination must have a tag after normalization. For example, `base` becomes `docker.io/library/base:latest`, while `base@sha256:…` returns `ProvisionError::Store(Error::InvalidCopyDestination { .. })` even when the source includes a digest. An explicit destination with both a tag and digest is accepted, and the report identifies the ignored digest. [Selector rules](architecture.md#selectors-and-local-lookup) · [Feature design §4](image-service-copy-design.md#4-reference-normalization-normalize-early-once-at-imageservice)
+The planning baseline is `cbbb7b88857754e0dd78ad4bb33fe6f6a84c0c76`. The Store API and low-level CLI already implement copy. The agreed destination rule follows that implementation. Every explicit destination must have a tag after normalization. For example, `base` becomes `docker.io/library/base:latest`, while `base@sha256:…` returns `ProvisionError::Store(Error::InvalidCopyDestination { .. })` even when the source includes a digest. An explicit destination with both a tag and digest is accepted, and the report identifies the ignored digest. [Selector rules](../architecture.md#selectors-and-local-lookup) · [Feature design §4](image-service-copy-design.md#4-reference-normalization-normalize-early-once-at-imageservice)
 
 ## Development record and stage gates
 
-At the start of Stage 1, create `docs/image-service-copy-development-record.md` in the crate. Link it to this plan and the design, and initialize each stage as pending. For each stage, record the revision, completed work, exact validation commands and outcomes, skipped checks and reasons, and the next step. Mark the stage complete when its gate has recorded evidence. Run `git diff --check` at each gate. If a consequential design conflict surfaces, stop at that boundary and record the evidence, affected behavior, preserved progress, and options for resolution. [Crate instructions](../AGENTS.md) · [Validation guide](validation.md)
+At the start of Stage 1, create `docs/image-service-copy-development-record.md` in the crate. Link it to this plan and the design, and initialize each stage as pending. For each stage, record the revision, completed work, exact validation commands and outcomes, skipped checks and reasons, and the next step. Mark the stage complete when its gate has recorded evidence. Run `git diff --check` at each gate. If a consequential design conflict surfaces, stop at that boundary and record the evidence, affected behavior, preserved progress, and options for resolution. [Crate instructions](../../AGENTS.md) · [Validation guide](../validation.md)
 
 ## Stage 1. Verify the Store prerequisite and normalization
 
@@ -50,7 +50,7 @@ pub fn copy_image(
 
 ## Stage 4. Verify and close out the crate
 
-Document the service method in rustdoc and add a checked example to the [library guide](library-guide.md). Record the service’s normalization, endpoint defaults, destination lock, report, and error behavior. Reconcile the digest-only destination example in the [feature design](image-service-copy-design.md) with the agreed rule once the tests confirm it.
+Document the service method in rustdoc and add a checked example to the [library guide](../library-guide.md). Record the service’s normalization, endpoint defaults, destination lock, report, and error behavior. Reconcile the digest-only destination example in the [feature design](image-service-copy-design.md) with the agreed rule once the tests confirm it.
 
 Run the final checks from the workspace root.
 
@@ -63,8 +63,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked -p hpc-image-store --no-deps
 git diff --check
 ```
 
-If strict Clippy stops on the previously recorded `raster` warnings, record the failure and run crate-only Clippy with `--no-deps`. If the full suite stops before doctests, run `cargo test --locked -p hpc-image-store --doc` separately. Check the example and documentation links. Record exact outcomes and environment limits in the development record. [Local checks and test environments](validation.md#local-checks)
+If strict Clippy stops on the previously recorded `raster` warnings, record the failure and run crate-only Clippy with `--no-deps`. If the full suite stops before doctests, run `cargo test --locked -p hpc-image-store --doc` separately. Check the example and documentation links. Record exact outcomes and environment limits in the development record. [Local checks and test environments](../validation.md#local-checks)
 
 After the final verification sweep, move `image-service-copy-design.md`, `image-service-copy-implementation-plan.md`, and `image-service-copy-development-record.md` from the crate’s `docs/` directory to `docs/archive/`. Update relative links in the archived documents and any links that point to them.
 
-Update the [crate validation guide](validation.md) after archiving. Summarize the overall crate check results and material limits, then link to the archived development record for stage details. Verify the links from their final locations and rerun `git diff --check`. Local results leave cross-node locking, namespace visibility, and crash durability on Lustre and VAST for deployment-site qualification. [Qualification limits](validation.md#qualification-limits)
+Update the [crate validation guide](../validation.md) after archiving. Summarize the overall crate check results and material limits, then link to the archived development record for stage details. Verify the links from their final locations and rerun `git diff --check`. Local results leave cross-node locking, namespace visibility, and crash durability on Lustre and VAST for deployment-site qualification. [Qualification limits](../validation.md#qualification-limits)
