@@ -1,9 +1,9 @@
-//! High-level provisioning from registries or local Podman storage into the Parallax runtime
-//! store.
+//! High-level image store operations and provisioning into the Parallax runtime store.
 
 use crate::{
-    Error, ImageSelector, ImportOptions, ListReport, LocalRef, OverlayStorage, PullContext,
-    PullOptions, RemoveReport, Store, StoreConfig, TransferContext,
+    CopyContext, CopyOptions, CopyReport, Error, ImageSelector, ImportOptions, ListReport,
+    LocalRef, OverlayStorage, PullContext, PullOptions, RemoveReport, Store, StoreConfig,
+    TransferContext,
 };
 use oci_spec::distribution::{ParseError, Reference};
 use raster::{Config, hook_run};
@@ -22,7 +22,7 @@ use std::{
 
 pub type ProvisionResult<T> = std::result::Result<T, ProvisionError>;
 
-/// Failure while making an image available in the Parallax runtime store.
+/// Failure while performing an image service operation.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProvisionError {
@@ -66,6 +66,8 @@ pub enum ProvisionError {
         #[source]
         source: ParseError,
     },
+    #[error("image copy requires an explicit source or destination store")]
+    MissingCopyEndpoint,
 }
 
 /// Coordinates the image store and the Parallax runtime cache
@@ -120,6 +122,48 @@ impl<'a> ImageService<'a> {
         temporary_directory: &Path,
     ) -> ProvisionResult<ImageSelector> {
         self.provision_image(reference, temporary_directory, Acquisition::Import)
+    }
+
+    /// Copy an image between distinct HPC image stores.
+    pub fn copy_image(
+        &self,
+        source: &str,
+        destination: Option<&str>,
+        from_store: Option<&Path>,
+        to_store: Option<&Path>,
+        options: &CopyOptions,
+    ) -> ProvisionResult<CopyReport> {
+        if from_store.is_none() && to_store.is_none() {
+            return Err(ProvisionError::MissingCopyEndpoint);
+        }
+        let source = normalized_selector(source)?;
+        let destination = destination.map(normalized_selector).transpose()?;
+
+        let source_store = from_store
+            .map(StoreConfig::new)
+            .transpose()?
+            .map(Store::new);
+        let source_store_ref = source_store.as_ref().unwrap_or(&self.store);
+
+        let destination_store = to_store.map(StoreConfig::new).transpose()?.map(Store::new);
+        let (destination_store_ref, lock_path) = match &destination_store {
+            Some(store) => (store, provision_lock_path(store.config().root())?),
+            None => (&self.store, self.lock_path.clone()),
+        };
+        let _mutation_lock = ProvisionLock::acquire(&lock_path)?;
+
+        let context = CopyContext {
+            skopeo: PathBuf::from(&self.config.skopeo_path),
+        };
+        destination_store_ref
+            .copy_from(
+                source_store_ref,
+                &source,
+                destination.as_ref(),
+                &context,
+                options,
+            )
+            .map_err(Into::into)
     }
 
     /// Ensure that the configured Parallax runtime store is ready for use.

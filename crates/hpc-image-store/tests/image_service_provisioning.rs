@@ -1,4 +1,6 @@
-use hpc_image_store::{ImageSelector, ImageService, ProvisionError, Store, StoreConfig};
+use hpc_image_store::{
+    CopyOptions, ImageSelector, ImageService, ProvisionError, Store, StoreConfig,
+};
 use raster::config::Config;
 use serde_json::Value;
 use std::fs;
@@ -473,4 +475,82 @@ fn invalid_input_and_store_setup_fail_before_acquisition() {
             .iter()
             .any(|entry| entry["tool"] == "skopeo")
     );
+}
+
+fn assert_no_copy_side_effects(fixture: &Fixture) {
+    for path in [
+        PathBuf::from(&fixture.config.hpc_image_store),
+        fixture.root().join("store.provision.lock"),
+        fixture.root().join("external"),
+        PathBuf::from(&fixture.config.parallax_imagestore),
+        fixture.workspace(),
+    ] {
+        assert!(!path.try_exists().unwrap(), "unexpected path {path:?}");
+    }
+    assert!(fixture.calls().is_empty());
+}
+
+#[test]
+fn copy_requires_an_explicit_store_endpoint() {
+    let fixture = Fixture::new();
+
+    let error = fixture
+        .service()
+        .copy_image(
+            SOURCE,
+            Some("base:stable"),
+            None,
+            None,
+            &CopyOptions::default(),
+        )
+        .unwrap_err();
+
+    assert!(matches!(error, ProvisionError::MissingCopyEndpoint));
+    assert_no_copy_side_effects(&fixture);
+}
+
+#[test]
+fn copy_rejects_a_malformed_source_before_setup() {
+    let fixture = Fixture::new();
+    let destination_store = fixture.root().join("external/store");
+    let malformed = "alpine:";
+
+    let error = fixture
+        .service()
+        .copy_image(
+            malformed,
+            None,
+            None,
+            Some(&destination_store),
+            &CopyOptions::default(),
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(error, ProvisionError::InvalidReference { reference, .. } if reference == malformed)
+    );
+    assert_no_copy_side_effects(&fixture);
+}
+
+#[test]
+fn copy_rejects_a_malformed_destination_before_setup() {
+    let fixture = Fixture::new();
+    let source_store = fixture.root().join("external/store");
+    let malformed = "base:";
+
+    let error = fixture
+        .service()
+        .copy_image(
+            SOURCE,
+            Some(malformed),
+            Some(&source_store),
+            None,
+            &CopyOptions::default(),
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(error, ProvisionError::InvalidReference { reference, .. } if reference == malformed)
+    );
+    assert_no_copy_side_effects(&fixture);
 }

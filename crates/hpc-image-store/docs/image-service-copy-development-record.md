@@ -6,7 +6,7 @@ and [feature design](image-service-copy-design.md).
 | Stage | Status |
 | --- | --- |
 | 1. Verify the Store prerequisite and normalization | Complete |
-| 2. Add the service API and endpoint routing | Pending |
+| 2. Add the service API and endpoint routing | Complete |
 | 3. Verify the service boundary end to end | Pending |
 | 4. Verify and close out the crate | Pending |
 
@@ -44,4 +44,28 @@ The Stage 1 gate passed on the first attempt. During planning, the baseline
 normalization run needed a retry with write access to the configured Cargo
 cache. The full crate sweep remains scheduled for Stage 4.
 
-Stage 2 is next and adds the service API and endpoint routing.
+## Stage 2 — Service API and endpoint routing
+
+Implemented and verified in the working tree on `image-service-copy` at
+`addb5dd079bd14e04e15ae76c939141ac4d06ae2`.
+
+`ImageService::copy_image()` rejects missing endpoint options and malformed
+references before setup. It uses the configured store for an omitted endpoint,
+holds the effective destination's provisioner lock, and delegates to
+`Store::copy_from()` with the configured Skopeo and the caller's options. The
+service returns the Store report or typed error directly. Three public API
+tests verify that missing endpoints and malformed source or destination input
+leave the stores, provisioner locks, runtime directories, and tool log untouched.
+
+| Command | Result |
+| --- | --- |
+| `cargo check --locked -p hpc-image-store` | Passed |
+| `cargo test --locked -p hpc-image-store --lib provisioner` | 15 passed |
+| `cargo test --locked -p hpc-image-store --test image_service_provisioning` | 14 passed, including the three new cases |
+| `rustfmt --check --edition 2024 --config skip_children=true crates/hpc-image-store/src/provisioner.rs crates/hpc-image-store/tests/image_service_provisioning.rs` | Passed |
+| `git diff --check` | Passed |
+
+The Stage 2 gate passed. Stage 3 is next and verifies successful copies across
+endpoint combinations, Store error propagation, and destination lock contention.
+The full crate suite, Clippy, crate-wide formatting, and strict rustdoc checks
+remain scheduled for the Stage 4 closeout.
