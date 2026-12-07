@@ -224,6 +224,41 @@ publication and cleanup. An [`Error::Recovery`] can report that the ref may
 already be visible. Later destination operations finish recorded recovery
 independently of the source.
 
+### Copying with ImageService
+
+Use [`ImageService::copy_image`] to copy with the configured Skopeo and
+Docker-compatible references. Supply at least one store path. In this example
+the omitted source endpoint uses the configured store, which must already
+contain `docker.io/analysis/tool:release`.
+
+```no_run
+use std::path::Path;
+
+use hpc_image_store::{CopyOptions, ImageService, ProvisionError};
+use raster::Config;
+
+let config = Config {
+    hpc_image_store: "/scratch/me/images".into(),
+    ..Config::default()
+};
+let service = ImageService::new(&config)?;
+let report = service.copy_image(
+    "analysis/tool:release",
+    Some("analysis/tool:stable"),
+    None,
+    Some(Path::new("/project/images")),
+    &CopyOptions::default(),
+)?;
+println!("{} {}", report.local_ref, report.stored_root);
+# Ok::<(), ProvisionError>(())
+```
+
+The service holds the destination's provisioner lock through the local copy
+and returns the committed [`CopyReport`]. An explicit destination requires a
+tag after normalization. If it also supplies a digest, the report records the
+ignored digest. A recovery error in [`ProvisionError::Store`] can report that
+the destination ref is already visible.
+
 ## Observing image existence
 
 `Store::exists(&ImageSelector) -> Result<bool>` observes identity in an existing,

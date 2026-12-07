@@ -8,7 +8,7 @@ and [feature design](image-service-copy-design.md).
 | 1. Verify the Store prerequisite and normalization | Complete |
 | 2. Add the service API and endpoint routing | Complete |
 | 3. Verify the service boundary end to end | Complete |
-| 4. Verify and close out the crate | Pending |
+| 4. Verify and close out the crate | Complete |
 
 ## Stage 1 — Store prerequisite and normalization
 
@@ -24,7 +24,7 @@ ignored digest. When the destination is omitted and the source has only a
 digest, Store uses the first 12 hexadecimal digits of that digest as the tag.
 The digest-only destination example in the design describes a different result.
 Stage 4 will update the example to match the agreed Store contract.
-[Store naming rules](architecture.md#selectors-and-local-lookup) · [Design §4](image-service-copy-design.md#4-reference-normalization-normalize-early-once-at-imageservice)
+[Store naming rules](../architecture.md#selectors-and-local-lookup) · [Design §4](image-service-copy-design.md#4-reference-normalization-normalize-early-once-at-imageservice)
 
 The existing Store tests verified literal names, digest-derived naming for an
 omitted destination, ignored destination digests, and rejection of a
@@ -116,7 +116,7 @@ The Stage 3 gate passed. Stage 4 is next and includes the crate-wide checks,
 rustdoc and library guide updates, and the design example correction. The local
 tests verify coordination and recovery on one host. Cross-node visibility,
 locking, and crash durability on Lustre and VAST need deployment-site
-qualification. [Validation limits](validation.md#qualification-limits)
+qualification. [Validation limits](../validation.md#qualification-limits)
 
 ### Lock test review follow-up
 
@@ -135,3 +135,51 @@ checks failed as expected:
 | Bypass the lock in `prepare_runtime_store()` | `cargo test --locked --target-dir target -p hpc-image-store --test image_service_provisioning copy_holds_only_the_destination_provision_lock_during_transfer -- --exact` | The preparation hook ran while copy was paused. The preparation worker exited before the parent observed lock contention. |
 | Leak the copy guard after a successful transfer | `cargo test --locked --target-dir target -p hpc-image-store --test image_service_provisioning copy_holds_only_the_destination_provision_lock_during_transfer -- --exact` | The copy worker reported success, but the preparation worker stayed blocked until the deadline. |
 | Leak the copy guard after a failed transfer | `cargo test --locked --target-dir target -p hpc-image-store --test image_service_provisioning copy_releases_the_destination_provision_lock_after_a_transfer_failure -- --exact` | The parent's lock probe returned `WouldBlock` while the copy worker awaited acknowledgment. |
+
+## Stage 4 — Verify and close out the crate
+
+On 7 December 2026, ran the crate checks on `image-service-copy` at
+`ec8ca6320cea2c45fa155e5783e1d55c1acd7e14` with the Stage 4 documentation edits.
+The Linux x86-64 runner used Rust and Cargo 1.99.1, rustfmt 1.10.0-stable,
+Clippy 0.1.99, Skopeo 1.18.0, Podman 5.4.2, and Python 3.13.5.
+
+The method rustdoc and the [library example](../library-guide.md#copying-with-imageservice)
+describe the configured endpoint defaults, reference normalization, destination
+provisioner lock, committed report, and typed errors. The feature design now
+matches the tested destination rule. An explicit digest-only destination is
+rejected even when the source includes a digest. A digest-derived tag applies
+when the destination is omitted and the source supplies a digest without a tag.
+
+| Command | Result |
+| --- | --- |
+| `cargo check --locked -p hpc-image-store` | Passed |
+| `cargo test --locked -p hpc-image-store` | Passed on retry with access to the configured Cargo build cache. The first attempt stopped before running tests because the build lock was on a read-only filesystem in the sandbox. |
+| `cargo clippy --locked -p hpc-image-store --all-targets -- -D warnings` | Exit 101 on 114 existing `raster` lint errors, matching the Store copy baseline. |
+| `cargo clippy --locked -p hpc-image-store --all-targets --no-deps -- -D warnings` | Passed |
+| `cargo fmt -p hpc-image-store -- --check` | Passed |
+| `RUSTDOCFLAGS="-D warnings" cargo doc --locked -p hpc-image-store --no-deps` | Passed. Verified the generated links and targets for the service method, Store method, copy types, and error variants. |
+| `git diff --check` | Passed before and after archiving. |
+
+| Test target | Passed | Ignored |
+| --- | ---: | ---: |
+| Library unit tests | 248 | 8 |
+| CLI binary unit tests | 0 | 0 |
+| CLI integration | 36 | 1 |
+| ImageService provisioning | 24 | 1 |
+| ImageService removal | 5 | 0 |
+| Disposable rootless Podman/Skopeo round trip | 1 | 0 |
+| Registry pull | 5 | 1 |
+| Doctests | 9 | 0 |
+
+The 328 passing tests include the explicit digest-only destination regression
+and the new compile-only service example. The owning tests exercised the ten
+ignored subprocess workers. The live Docker Hub smoke test remained ignored
+because it is opt-in and uses a live registry. The full suite reached doctests,
+so a separate doctest run was unnecessary.
+
+The design, implementation plan, and development record are archived together.
+The [validation guide](../validation.md#validation-record) summarizes the crate
+results. Relative links and heading anchors were checked from their final locations.
+Lustre and VAST still require deployment-site qualification for cross-node
+locking, namespace visibility, filesystem primitives, and crash durability.
+Application CLI integration remains a separate follow-up.

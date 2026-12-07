@@ -53,6 +53,22 @@ registry access.
 
 ## Validation record
 
+### 7 December 2026 — ImageService copy closeout
+
+The full crate suite passed 328 tests on Linux with Rust 1.99.1, Skopeo 1.18.0,
+and Podman 5.4.2. The run included the service endpoint, normalization, and
+destination lock tests, a disposable rootless Podman/Skopeo round trip, and
+nine doctests. The owning tests exercised ten ignored subprocess workers. The
+opt-in Docker Hub smoke test remained ignored.
+
+The crate check, format check, strict rustdoc, and diff whitespace check passed.
+Dependency-inclusive strict Clippy stopped on existing `raster` lints. Crate-only
+strict Clippy passed. The suite needed access to the configured Cargo build cache.
+Cross-node locking, namespace visibility, filesystem primitives, and crash
+durability on Lustre and VAST still require deployment-site qualification.
+See the [archived Stage 4 record](archive/image-service-copy-development-record.md#stage-4--verify-and-close-out-the-crate)
+for commands and per-target results.
+
 ### 7 December 2026 — Store-to-store copy closeout
 
 The full crate suite passed on Linux with Rust 1.99.1, Skopeo 1.18.0, and
