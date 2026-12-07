@@ -323,14 +323,15 @@ fn copy_builds_fresh_metadata_and_uses_private_staging() {
     }
     let calls = fixture.tool_calls();
     assert_eq!(calls.len(), 6);
-    for pair in calls.chunks_exact(2) {
-        assert_eq!(pair[0], ["copy", "--help"]);
+    let (pairs, _) = calls.as_chunks::<2>();
+    for [probe, transfer] in pairs {
+        assert_eq!(probe, &["copy", "--help"]);
         assert_eq!(
-            Path::new(pair[1][3].as_str()),
+            Path::new(transfer[3].as_str()),
             fs::canonicalize(root).unwrap().join("blobs")
         );
         assert_eq!(
-            Path::new(pair[1][6].strip_prefix("oci:").unwrap()),
+            Path::new(transfer[6].strip_prefix("oci:").unwrap()),
             fs::canonicalize(&source_raw).unwrap()
         );
     }

@@ -9,7 +9,7 @@ and their timelines.
 ## Align destination naming across acquisitions
 
 Revisit whether `Store::import()` and `Store::pull()` should follow the
-[copy naming policy](hpc-image-store-copy-design.md#3-literal-selector-and-destination-semantics).
+[copy naming policy](library-guide.md#copying-between-stores).
 Today, import and pull accept an explicit digest-only destination when the
 source has an explicit digest and generate a tag from that source digest.
 Consider requiring a tag on every explicit destination and generating a tag
@@ -52,7 +52,7 @@ including after marker publication.
 The motivation is to help users restore a damaged store to working order in
 place, preserving healthy images, local names, notes, and provenance instead
 of requiring them to discard and recreate the store. Current operational
-guidance is in the [user guide](../user-guide.md#recovery-failures-and-manual-resolution).
+guidance is in the [user guide](user-guide.md#recovery-failures-and-manual-resolution).
 
 Image removal records intent, durably unlinks the
 target, then proves remaining reachability and removes content. A damaged

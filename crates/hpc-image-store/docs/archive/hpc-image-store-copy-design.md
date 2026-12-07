@@ -1,6 +1,8 @@
 # HPC image store: store-to-store image copy
 
-**Status:** Consolidated feature design; implementation pending.
+> Historical design. See the [architecture](../architecture.md),
+> [user guide](../user-guide.md#copy-between-stores), and
+> [library guide](../library-guide.md#copying-between-stores) for current behavior.
 
 **Component:** `hpc-image-store` — storage library (`Store`) and its low-level CLI.
 

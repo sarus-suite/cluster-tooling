@@ -149,7 +149,8 @@ hpc-image-store --store /project/images --json copy \
 `--store` selects the destination and `--from-store` selects the source. Both
 paths must be accessible from the same host and identify distinct stores.
 The source must already be initialized. Copy can initialize a missing or empty
-destination beneath a prepared immediate parent. It preserves the committed
+destination beneath a prepared immediate parent and resume recognized interrupted
+destination setup. It preserves the committed
 manifest digest and stores the content independently in the destination.
 Use `--skopeo PATH` to select the executable. Copy uses the stored platform and
 rejects `--platform` before preparing either store.
@@ -161,10 +162,14 @@ For a digest-only source, copy uses the first 12 hexadecimal digits of the
 digest as the tag. An explicit destination requires a tag. If it also includes
 a digest, copy reports the ignored digest on stderr, including with `--json`.
 
-Use `--replace` to replace an existing destination ref. The destination
+Use `--replace` to replace an existing destination ref, even if it already
+points to the same digest. The destination
 inherits the source notes unless you pass `--notes`. Use `--notes ''` to
 override the inherited notes with an empty string. On success, copy prints
 the committed ref and stored root, or a JSON report with `--json`.
+If copy reports possible publication with status 1, inspect the destination
+with `list` before retrying. Listing first attempts recorded recovery, which can
+finish with the source unavailable. See [output and troubleshooting](#output-and-troubleshooting).
 
 ## Inventory and checking
 
@@ -196,7 +201,7 @@ config image ID, `podman images` may retain the existing display values; use
 `NamesHistory`.
 
 The reported image creation time is cached by the operation that acquired it.
-For this purpose, import and pull prefer the image config's creation time.
+For this purpose, import, pull, and copy prefer the image config's creation time.
 When it is missing, invalid, or exactly the Unix epoch, they try the manifest's
 `org.opencontainers.image.created` annotation, then the config's matching label.
 Fallback values must be valid RFC 3339 timestamps other than the Unix epoch.

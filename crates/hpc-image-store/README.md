@@ -5,7 +5,8 @@ The workspace-private crate provides a synchronous Rust library and the
 `hpc-image-store` low-level CLI for debugging and direct interaction.
 
 Import images from local Podman containers-storage, pull one OCI image manifest
-directly from a registry, and export stored images back to containers-storage.
+directly from a registry, copy an image between stores, and export
+stored images back to containers-storage.
 The store shares immutable image objects between refs. It also supports inventory,
 structural checking, lightweight existence and digest-reference queries, and explicit ref removal
 with immediate unused-content reclamation.
@@ -26,6 +27,7 @@ an already prepared parent directory. See the
 
 ```sh
 hpc-image-store --store /scratch/me/images import localhost/tool:latest analysis/tool:release
+hpc-image-store --store /scratch/me/copied-images copy --from-store /scratch/me/images analysis/tool:release
 hpc-image-store --store /scratch/me/images list
 hpc-image-store --store /scratch/me/images exists analysis/tool:release
 hpc-image-store --store /scratch/me/images resolve analysis/tool:release
@@ -35,11 +37,12 @@ hpc-image-store --store /scratch/me/images remove analysis/tool:release
 ```
 
 Import, pull, and list initialize a missing or empty store beneath its prepared parent.
-There is no separate `init` command. Failed setup is recorded; retry with list,
-import, or pull to finish initialization. Other operations preserve pending setup
-and return an error. Remove requires an initialized store and
-finishes unused-content reclamation before success, preserving shared objects
-and namespace prefixes needed by other names. Import, pull, and their replacements
+Copy can also initialize its destination and requires an initialized source.
+There is no separate `init` command. A failed initialization is recorded and can
+be recovered by retrying  with an operation that can initialize the affected store.
+Remove requires an initialized store and finishes unused-content reclamation
+before success, preserving shared objects and namespace prefixes needed by
+other names. Import, pull, copy, and their replacements
 also complete their own durable staging cleanup and reclamation. Unrecorded
 remnants remain preserved; there is no general reclamation interface.
 

@@ -8,30 +8,17 @@ historical plans and results.
 
 ```sh
 cargo check --locked -p hpc-image-store
-cargo test --locked -p hpc-image-store --doc
+cargo test --locked -p hpc-image-store
 cargo clippy --locked -p hpc-image-store --all-targets -- -D warnings
 cargo fmt -p hpc-image-store -- --check
 RUSTDOCFLAGS="-D warnings" cargo doc --locked -p hpc-image-store --no-deps
 git diff --check
 ```
 
-The following command selects the storage tests used for the validation record
-below. The library guide is included in crate rustdoc, so its examples compile
-as doctests. Review relative links in the repository and API links in the
-generated documentation.
-
-```sh
-cargo test --locked -p hpc-image-store \
-  --lib --test cli --test registry_pull --test real_transfers -- \
-  --skip provisioner:: \
-  --skip resolution_reads_exact_tagged_roots_and_removes_tags \
-  --skip resolve_outputs_digest_references_and_distinguishes_absence_from_damage \
-  --skip resolve_preserves_setup_recovery_and_parser_contracts \
-  --skip creation_time_uses_valid_non_epoch_candidates_in_order \
-  --skip acquisitions_cache_creation_fallbacks_without_changing_content \
-  --skip unusable_optional_labels_do_not_fail_acquisition \
-  --skip replacement_refreshes_cached_creation_time_and_list_order
-```
+The library guide is included in crate rustdoc, so its examples compile as
+doctests. If the full suite stops before reaching them, run
+`cargo test --locked -p hpc-image-store --doc` separately. Review relative links
+in the repository and API links in the generated documentation.
 
 The ignored worker tests are subprocess entry points invoked by their owning
 tests. Run the owning tests through the ordinary runner. The separately ignored
@@ -66,6 +53,29 @@ registry access.
 
 ## Validation record
 
+### 7 December 2026 — Store-to-store copy closeout
+
+The full crate suite passed on Linux with Rust 1.99.1, Skopeo 1.18.0, and
+Podman 5.4.2. It ran 312 tests, including 246 library tests, 36 CLI tests,
+16 service integration tests, five controlled-registry tests, one disposable
+Podman/Skopeo round trip, and eight doctests. The test runners left nine internal
+worker entry points and the opt-in Docker Hub smoke test ignored. The owning tests
+exercised the worker entry points.
+
+Copy coverage included exact digest preservation, independent use after source
+removal, opposite-direction copies, surviving-child lock inheritance,
+destination-only recovery, and CLI JSON and error behavior. The alias fixtures
+exercise canonical root and hard-linked lock identity equality locally.
+
+The crate check, format check, strict rustdoc, and diff whitespace check passed.
+Dependency-inclusive strict Clippy stopped on the existing `raster` warnings.
+Crate-only strict Clippy and the focused copy suite passed after correcting one
+lint in a copy test. The test suite needed write access to the configured Cargo
+build cache. See the [archived Stage 7 record](archive/hpc-image-store-copy-development-record.md#stage-7-verification)
+for exact commands and target results.
+
+### 4 December 2026 — Scoped baseline
+
 On 4 December 2026, the scoped runtime suite passed on Linux with Rust 1.99.1,
 Podman 5.4.2, and Skopeo 1.18.0. It ran 203 library tests, 31 CLI tests, five
 controlled-registry tests, and one real-transfer test. The library and CLI runners
@@ -89,7 +99,7 @@ The crate check, seven doctests, strict rustdoc, relative Markdown links,
 generated links for `Store::resolve` and `ContentMetadata::created`, and the diff
 whitespace check passed. Strict Clippy stopped on existing warnings in the
 `raster` dependency.
-The crate's format check flagged existing trailing whitespace in
+At that revision, the crate's format check flagged trailing whitespace in
 `src/provisioner.rs`. The Rust files changed here passed an isolated format
 check.
 
@@ -97,8 +107,10 @@ check.
 
 Local interruption and sync-failure tests establish operation ordering and
 recovery behavior. Actual power-loss persistence and cross-node behavior,
-including locking, namespace visibility, and required filesystem primitives on
-Lustre and VAST, require tests at the deployment site.
+including locking, namespace visibility, and required filesystem primitives,
+require tests on the deployment filesystem for both Lustre and VAST. Use
+consistent canonical store paths across participating clients when qualifying
+cross-node copy coordination.
 
 Explicit checking can miss same-size corruption and invalid compressed or tar
 data. It checks structure and object availability without hashing blobs or
