@@ -48,7 +48,7 @@ ignored by design. Recheck the baseline when development starts.
   destination, optional `PathBuf` endpoints, and a `replace` flag. Extend
   `ImageServiceOps` with the method below. The real adapter constructs
   `ImageService` from the effective configuration and calls its existing
-  `copy_image` method.
+  `copy_image` method with both endpoint paths wrapped in `Some`.
 
   ```rust
   fn copy_image(
@@ -56,32 +56,34 @@ ignored by design. Recheck the baseline when development starts.
       config: &Config,
       source: &str,
       destination: Option<&str>,
-      from_store: Option<&Path>,
-      to_store: Option<&Path>,
+      from_store: &Path,
+      to_store: &Path,
       options: &CopyOptions,
-  ) -> ProvisionResult<CopyReport>;
+  ) -> Result<CopyReport, AppError>;
   ```
 
-- Reject missing endpoints and validate supplied paths before calling the
-  service, including when callers construct `CommandSpec` directly. Share the
-  nonempty, absolute, UTF-8 path validation used by `--hpc-image-store` and
-  preserve that option's diagnostics. Load configuration through
-  `load_config_with_overrides`. Forward raw reference strings and optional
-  endpoint paths unchanged with `CopyOptions { replace, notes: None }`.
+- Load configuration through `load_config_with_overrides`. In the copy
+  handler, require at least one explicit endpoint, including for direct
+  `CommandSpec` calls. Share the nonempty, absolute, UTF-8 path validation
+  used by `--hpc-image-store` for supplied paths and preserve that option's
+  diagnostics. Fill an omitted endpoint from the effective configured HPC
+  store. Pass both resulting paths and the raw reference strings to the
+  adapter with `CopyOptions { replace, notes: None }`.
   Filesystem identity checks remain with Store. Copy requires no runtime setup.
 - On success, display `CopyReport.local_ref` and `stored_root` on stdout with
   the effective input paths as supplied or configured. Send the ignored
-  destination digest from the report to stderr when present. Match typed
-  service errors before mapping invalid references and invalid destination
-  naming to `AppError::UnsupportedInput` and operational failures to
+  destination digest from the report to stderr when present. In the real
+  adapter, match typed service errors before mapping invalid references and
+  invalid destination naming to `AppError::UnsupportedInput` and operational failures to
   `AppError::Runtime`. Include endpoint and reference context and retain the
   underlying diagnostic, including any warning that publication may already
   be visible. Emit the success summary only when the service returns a report.
 
 **Gate.** Run `cargo test --locked -p sarusctl --lib`. Extend the existing fake
-to capture the call and return a report or typed error. Cover both default-store
-directions, two explicit endpoints, the global override, and rejection of empty,
-relative, and non-UTF-8 endpoint paths. Verify unchanged raw references including
+to capture both resolved endpoint paths and return a report or application
+error. Cover both default-store directions, two explicit endpoints, the global
+override, and rejection of empty, relative, and non-UTF-8 endpoint paths.
+Verify unchanged raw references including
 bare names, registry ports, and tag-plus-digest forms. Check omitted destination,
 replacement, inherited notes, and report-driven output. Exercise invalid
 references, missing sources, aliases, collisions, and potentially visible

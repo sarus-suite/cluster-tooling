@@ -2,8 +2,8 @@ mod yaml_images;
 
 use clap::ValueEnum;
 use hpc_image_store::{
-    Error as ImageStoreError, ImageSelector, ImageService, ListReport, ProvisionError,
-    RemoveReport, format_list_podman,
+    CopyOptions, CopyReport, Error as ImageStoreError, ImageSelector, ImageService, ListReport,
+    ProvisionError, RemoveReport, format_list_podman,
 };
 use raster::{self, EDF, config::Config};
 use saphyr::{ScalarOwned, YamlOwned};
@@ -74,6 +74,13 @@ pub enum CommandSpec {
     },
     Rmi {
         image: String,
+    },
+    ImageCopy {
+        source: String,
+        destination: Option<String>,
+        from_store: Option<PathBuf>,
+        to_store: Option<PathBuf>,
+        replace: bool,
     },
     Run {
         filepath: String,
@@ -206,6 +213,15 @@ pub trait ImageServiceOps {
     ) -> Result<ImageSelector, AppError>;
     fn list_images(&self, config: &Config) -> Result<ListReport, AppError>;
     fn remove_image(&self, config: &Config, image: &str) -> Result<RemoveReport, AppError>;
+    fn copy_image(
+        &self,
+        config: &Config,
+        source: &str,
+        destination: Option<&str>,
+        from_store: &Path,
+        to_store: &Path,
+        options: &CopyOptions,
+    ) -> Result<CopyReport, AppError>;
 }
 
 pub struct RealImageServiceOps;
@@ -268,6 +284,28 @@ impl ImageServiceOps for RealImageServiceOps {
                 error => AppError::Runtime(format!("Failed to remove image {image}: {error}")),
             })
     }
+
+    fn copy_image(
+        &self,
+        config: &Config,
+        source: &str,
+        destination: Option<&str>,
+        from_store: &Path,
+        to_store: &Path,
+        options: &CopyOptions,
+    ) -> Result<CopyReport, AppError> {
+        ImageService::new(config)
+            .and_then(|service| {
+                service.copy_image(
+                    source,
+                    destination,
+                    Some(from_store),
+                    Some(to_store),
+                    options,
+                )
+            })
+            .map_err(|error| image_copy_error(source, destination, from_store, to_store, error))
+    }
 }
 
 fn image_provision_error(image: &str, error: ProvisionError) -> AppError {
@@ -278,6 +316,31 @@ fn image_provision_error(image: &str, error: ProvisionError) -> AppError {
             ))
         }
         error => AppError::Runtime(error.to_string()),
+    }
+}
+
+fn image_copy_error(
+    source: &str,
+    destination: Option<&str>,
+    from_store: &Path,
+    to_store: &Path,
+    error: ProvisionError,
+) -> AppError {
+    let name = destination.unwrap_or("<source-derived name>");
+    let message = format!(
+        "Failed to copy image {source:?} from {} to {} as {name:?}: {error}",
+        from_store.display(),
+        to_store.display(),
+    );
+    match error {
+        ProvisionError::InvalidReference { .. }
+        | ProvisionError::Store(
+            ImageStoreError::InvalidSelector { .. }
+            | ImageStoreError::InvalidDigest(_)
+            | ImageStoreError::InvalidRef { .. }
+            | ImageStoreError::InvalidCopyDestination { .. },
+        ) => AppError::UnsupportedInput(message),
+        _ => AppError::Runtime(message),
     }
 }
 
@@ -784,6 +847,24 @@ pub fn execute_command_with_options(
             let config = load_config_with_overrides(deps.raster, &options, None)?;
             rmi_command(&image, &config, deps)
         }
+        CommandSpec::ImageCopy {
+            source,
+            destination,
+            from_store,
+            to_store,
+            replace,
+        } => {
+            let config = load_config_with_overrides(deps.raster, &options, None)?;
+            image_copy_command(
+                &config,
+                deps.image_service,
+                &source,
+                destination.as_deref(),
+                from_store.as_deref(),
+                to_store.as_deref(),
+                replace,
+            )
+        }
         CommandSpec::Run {
             // Run is the only command that loads the config on its own to facilitate testing of invalid EDF files without needing a valid config present
             filepath,
@@ -812,22 +893,22 @@ fn apply_cli_store_overrides(config: &mut Config, options: &ExecOptions) -> Resu
         config.parallax_imagestore = parallax_imagestore.clone();
     }
     if let Some(hpc_image_store) = &options.hpc_imagestore {
-        if hpc_image_store.as_os_str().is_empty() {
-            return Err(AppError::ConfigLoad(
-                "--hpc-image-store value must not be empty".into(),
-            ));
-        }
-        if hpc_image_store.is_relative() {
-            return Err(AppError::ConfigLoad(
-                "--hpc-image-store value must be an absolute path".into(),
-            ));
-        }
-        config.hpc_image_store = hpc_image_store
-            .to_str()
-            .ok_or_else(|| AppError::ConfigLoad("--hpc-image-store must be valid UTF-8".into()))?
+        config.hpc_image_store = validate_store_path("--hpc-image-store", hpc_image_store)
+            .map_err(AppError::ConfigLoad)?
             .to_owned();
     }
     Ok(())
+}
+
+fn validate_store_path<'a>(option: &str, path: &'a Path) -> Result<&'a str, String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("{option} value must not be empty"));
+    }
+    if path.is_relative() {
+        return Err(format!("{option} value must be an absolute path"));
+    }
+    path.to_str()
+        .ok_or_else(|| format!("{option} must be valid UTF-8"))
 }
 
 fn validate_command(filepath: &str, deps: &AppDeps<'_>) -> Result<AppOutput, AppError> {
@@ -964,6 +1045,54 @@ fn pull_command(
 fn rmi_command(image: &str, config: &Config, deps: &AppDeps<'_>) -> Result<AppOutput, AppError> {
     deps.image_service.remove_image(config, image)?;
     Ok(AppOutput::success(""))
+}
+
+fn image_copy_command(
+    config: &Config,
+    image_service: &dyn ImageServiceOps,
+    source: &str,
+    destination: Option<&str>,
+    from_store: Option<&Path>,
+    to_store: Option<&Path>,
+    replace: bool,
+) -> Result<AppOutput, AppError> {
+    if from_store.is_none() && to_store.is_none() {
+        return Err(AppError::UnsupportedInput(
+            "Image copy requires --from-store or --to-store".into(),
+        ));
+    }
+    for (option, path) in [("--from-store", from_store), ("--to-store", to_store)] {
+        if let Some(path) = path {
+            validate_store_path(option, path).map_err(AppError::UnsupportedInput)?;
+        }
+    }
+
+    let default_store = Path::new(&config.hpc_image_store);
+    let from_store = from_store.unwrap_or(default_store);
+    let to_store = to_store.unwrap_or(default_store);
+    let report = image_service.copy_image(
+        config,
+        source,
+        destination,
+        from_store,
+        to_store,
+        &CopyOptions {
+            replace,
+            notes: None,
+        },
+    )?;
+
+    let mut output = AppOutput::success(format!(
+        "Copied image\n  From: {}\n  To:   {}\n  As:   {}\n  Digest: {}",
+        from_store.display(),
+        to_store.display(),
+        report.local_ref,
+        report.stored_root
+    ));
+    if let Some(digest) = report.ignored_destination_digest {
+        output.stderr = format!("Warning: supplied destination digest {digest} was ignored");
+    }
+    Ok(output)
 }
 
 fn ensure_run_image(
@@ -2048,6 +2177,15 @@ spec:
         }
     }
 
+    struct CopyCall {
+        config: Config,
+        source: String,
+        destination: Option<String>,
+        from_store: PathBuf,
+        to_store: PathBuf,
+        options: CopyOptions,
+    }
+
     struct FakeHpcStore {
         list_report: Result<ListReport, AppError>,
         calls: Rc<RefCell<Vec<String>>>,
@@ -2056,6 +2194,8 @@ spec:
         provision_verbose: RefCell<Vec<bool>>,
         remove_error: Option<AppError>,
         failure: Option<&'static str>,
+        copy_calls: RefCell<Vec<CopyCall>>,
+        copy_result: RefCell<Option<Result<CopyReport, AppError>>>,
     }
 
     impl FakeHpcStore {
@@ -2072,6 +2212,8 @@ spec:
                 provision_verbose: RefCell::new(Vec::new()),
                 remove_error: None,
                 failure: None,
+                copy_calls: RefCell::default(),
+                copy_result: RefCell::default(),
             }
         }
 
@@ -2182,6 +2324,409 @@ spec:
                 .borrow_mut()
                 .push(PathBuf::from(&config.hpc_image_store));
             self.list_report.clone()
+        }
+
+        fn copy_image(
+            &self,
+            config: &Config,
+            source: &str,
+            destination: Option<&str>,
+            from_store: &Path,
+            to_store: &Path,
+            options: &CopyOptions,
+        ) -> Result<CopyReport, AppError> {
+            self.calls.borrow_mut().push("hpc_copy".into());
+            self.copy_calls.borrow_mut().push(CopyCall {
+                config: config.clone(),
+                source: source.into(),
+                destination: destination.map(str::to_owned),
+                from_store: from_store.to_path_buf(),
+                to_store: to_store.to_path_buf(),
+                options: options.clone(),
+            });
+            self.copy_result
+                .borrow_mut()
+                .take()
+                .expect("unexpected copy")
+        }
+    }
+
+    struct CopyTestUser;
+
+    impl UserContext for CopyTestUser {
+        fn current_user(&self) -> Result<CurrentUser, AppError> {
+            panic!("copy must not look up the runtime user")
+        }
+    }
+
+    #[test]
+    fn image_copy_forwards_inputs_and_displays_the_service_report() {
+        let root = format!("sha256:{}", "a".repeat(64));
+        let ignored = format!("sha256:{}", "b".repeat(64));
+        let tagged = format!("registry.example:5000/team/tool:Release@{root}");
+        let renamed = format!("base:stable@{ignored}");
+        let local_ref = "docker.io/library/base:stable";
+        let mut config = sample_config();
+        config.skopeo_path = "/configured/skopeo".into();
+        let default = config.hpc_image_store.clone();
+        let raster = FakeRasterOps::new(config);
+
+        for (source, destination, from, to, hpc_override, replace, ignored_digest) in [
+            (
+                "alpine",
+                None,
+                None,
+                Some("/project/./store"),
+                None,
+                false,
+                None,
+            ),
+            (
+                tagged.as_str(),
+                None,
+                Some("/project/store"),
+                None,
+                None,
+                false,
+                None,
+            ),
+            (
+                "team/tool:Release",
+                Some(renamed.as_str()),
+                Some("/from"),
+                Some("/to"),
+                None,
+                true,
+                Some(ignored.as_str()),
+            ),
+            (
+                "alpine",
+                Some("base"),
+                Some("/project/store"),
+                None,
+                Some("/override"),
+                false,
+                None,
+            ),
+        ] {
+            let runtime = FakeContainerRuntime::new();
+            let store = FakeHpcStore {
+                copy_result: RefCell::new(Some(Ok(CopyReport {
+                    local_ref: hpc_image_store::LocalRef::new(local_ref).unwrap(),
+                    stored_root: root.parse().unwrap(),
+                    content: hpc_image_store::ContentMetadata {
+                        config_digest: format!("sha256:{}", "c".repeat(64)).parse().unwrap(),
+                        platform: hpc_image_store::Platform {
+                            os: "linux".into(),
+                            architecture: "amd64".into(),
+                            variant: None,
+                        },
+                        created: None,
+                        size_bytes: 1,
+                    },
+                    ignored_destination_digest: ignored_digest.map(|value| value.parse().unwrap()),
+                }))),
+                ..FakeHpcStore::new(&runtime)
+            };
+            let deps = AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &CopyTestUser)
+            };
+            let command = CommandSpec::ImageCopy {
+                source: source.into(),
+                destination: destination.map(str::to_owned),
+                from_store: from.map(PathBuf::from),
+                to_store: to.map(PathBuf::from),
+                replace,
+            };
+            assert_eq!(command.output_format(), FormatOutput::Text);
+            let output = execute_command_with_options(
+                command,
+                &deps,
+                ExecOptions {
+                    hpc_imagestore: hpc_override.map(PathBuf::from),
+                    ..ExecOptions::default()
+                },
+            )
+            .unwrap();
+
+            let effective_default = hpc_override.unwrap_or(&default);
+            let calls = store.copy_calls.borrow();
+            assert_eq!(calls.len(), 1);
+            let call = &calls[0];
+            assert_eq!(call.config.hpc_image_store, effective_default);
+            assert_eq!(call.config.skopeo_path, "/configured/skopeo");
+            assert_eq!(call.source, source);
+            assert_eq!(call.destination.as_deref(), destination);
+            assert_eq!(
+                call.from_store.as_os_str(),
+                OsStr::new(from.unwrap_or(effective_default))
+            );
+            assert_eq!(
+                call.to_store.as_os_str(),
+                OsStr::new(to.unwrap_or(effective_default))
+            );
+            assert_eq!(call.options.replace, replace);
+            assert_eq!(call.options.notes, None);
+            assert_eq!(runtime.calls(), ["hpc_copy"]);
+            assert!(store.paths.borrow().is_empty());
+
+            assert_eq!(output.return_code, 0);
+            assert_eq!(
+                output.stdout,
+                format!(
+                    "Copied image\n  From: {}\n  To:   {}\n  As:   {local_ref}\n  Digest: {root}",
+                    from.unwrap_or(effective_default),
+                    to.unwrap_or(effective_default),
+                )
+            );
+            assert_eq!(
+                output.stderr,
+                ignored_digest.map_or_else(String::new, |digest| {
+                    format!("Warning: supplied destination digest {digest} was ignored")
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn image_copy_rejects_invalid_endpoints_before_service_calls() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let raster = FakeRasterOps::new(sample_config());
+        let runtime = FakeContainerRuntime::new();
+        let store = FakeHpcStore::new(&runtime);
+        let deps = AppDeps {
+            image_service: &store,
+            ..mock_deps(&raster, &runtime, &CopyTestUser)
+        };
+        let copy = |from_store, to_store| {
+            execute_command(
+                CommandSpec::ImageCopy {
+                    source: "alpine".into(),
+                    destination: None,
+                    from_store,
+                    to_store,
+                    replace: false,
+                },
+                &deps,
+            )
+            .unwrap_err()
+        };
+        assert_eq!(
+            copy(None, None),
+            AppError::UnsupportedInput("Image copy requires --from-store or --to-store".into())
+        );
+        for (path, diagnostic) in [
+            (PathBuf::new(), "value must not be empty"),
+            (PathBuf::from("relative"), "value must be an absolute path"),
+            (
+                PathBuf::from(OsStr::from_bytes(b"/store/\xff")),
+                "must be valid UTF-8",
+            ),
+        ] {
+            assert_eq!(
+                copy(Some(path.clone()), Some("/to".into())),
+                AppError::UnsupportedInput(format!("--from-store {diagnostic}"))
+            );
+            assert_eq!(
+                copy(Some("/from".into()), Some(path.clone())),
+                AppError::UnsupportedInput(format!("--to-store {diagnostic}"))
+            );
+            assert_eq!(
+                load_config_with_overrides(
+                    &raster,
+                    &ExecOptions {
+                        hpc_imagestore: Some(path),
+                        ..ExecOptions::default()
+                    },
+                    None,
+                )
+                .unwrap_err(),
+                AppError::ConfigLoad(format!("--hpc-image-store {diagnostic}"))
+            );
+        }
+        assert!(store.copy_calls.borrow().is_empty());
+        assert!(runtime.calls().is_empty());
+        assert!(store.paths.borrow().is_empty());
+    }
+
+    #[test]
+    fn real_image_copy_converts_reference_and_setup_errors() {
+        let mut config = sample_config();
+        let unsupported_digest = format!("alpine@sha512:{}", "a".repeat(128));
+        for (source, destination) in [
+            ("alpine:", None),
+            ("alpine", Some("base:")),
+            (unsupported_digest.as_str(), None),
+        ] {
+            let from = Path::new("/source-alias/./store");
+            let to = Path::new(&config.hpc_image_store);
+            let options = CopyOptions::default();
+            let underlying = ImageService::new(&config)
+                .unwrap()
+                .copy_image(source, destination, Some(from), Some(to), &options)
+                .unwrap_err();
+            let error = RealImageServiceOps
+                .copy_image(&config, source, destination, from, to, &options)
+                .unwrap_err();
+            let name = destination.unwrap_or("<source-derived name>");
+            assert_eq!(
+                error,
+                AppError::UnsupportedInput(format!(
+                    "Failed to copy image {source:?} from {} to {} as {name:?}: {underlying}",
+                    from.display(),
+                    to.display(),
+                ))
+            );
+        }
+
+        config.hpc_image_store.clear();
+        assert!(matches!(
+            RealImageServiceOps
+                .copy_image(
+                    &config,
+                    "alpine",
+                    Some("base"),
+                    Path::new("/from"),
+                    Path::new("/to"),
+                    &CopyOptions::default(),
+                ),
+            Err(AppError::Runtime(message))
+                if message.starts_with("Failed to copy image \"alpine\" from /from to /to as \"base\": ")
+                    && message.contains("store path is empty")
+        ));
+    }
+
+    #[test]
+    fn image_copy_preserves_service_failure_context() {
+        use hpc_image_store::{LocalRef, NamespaceChange};
+
+        let config = sample_config();
+        let default = config.hpc_image_store.clone();
+        let raster = FakeRasterOps::new(config);
+        let from = "/source-alias/./store";
+        let digest_only = format!("base@sha256:{}", "a".repeat(64));
+        let local_ref = LocalRef::new("docker.io/library/base:stable").unwrap();
+        let store_error = ProvisionError::Store;
+
+        for (source, destination, error, unsupported) in [
+            (
+                "alpine",
+                Some(digest_only.as_str()),
+                store_error(ImageStoreError::InvalidCopyDestination {
+                    source_selector: "docker.io/library/alpine:latest".into(),
+                    destination: format!("docker.io/library/{digest_only}"),
+                }),
+                true,
+            ),
+            (
+                "alpine",
+                None,
+                store_error(ImageStoreError::InvalidSelector {
+                    value: "docker.io/library/alpine".into(),
+                    reason: "test selector error",
+                }),
+                true,
+            ),
+            (
+                "alpine",
+                Some("base"),
+                store_error(ImageStoreError::InvalidRef {
+                    value: "docker.io/library/base".into(),
+                    reason: "test local ref error",
+                }),
+                true,
+            ),
+            (
+                "alpine",
+                None,
+                store_error(ImageStoreError::MissingStore(from.into())),
+                false,
+            ),
+            (
+                "alpine",
+                None,
+                store_error(ImageStoreError::RefMissing(
+                    LocalRef::new("docker.io/library/alpine:latest").unwrap(),
+                )),
+                false,
+            ),
+            (
+                "alpine",
+                Some("base:stable"),
+                store_error(ImageStoreError::SameCopyStore {
+                    source_store: from.into(),
+                    destination_store: default.clone().into(),
+                }),
+                false,
+            ),
+            (
+                "alpine",
+                Some("base:stable"),
+                store_error(ImageStoreError::RefExists(local_ref.clone())),
+                false,
+            ),
+            (
+                "alpine",
+                Some("base:stable"),
+                store_error(ImageStoreError::Recovery {
+                    record_path: Path::new(&default).join("pending"),
+                    reference: Some(local_ref),
+                    phase: "intent",
+                    change: Some(NamespaceChange::RefPublished),
+                    remaining: "retry recovery",
+                    source: Box::new(ImageStoreError::Durability {
+                        change: NamespaceChange::RefPublished,
+                        path: Path::new(&default).join("refs/base"),
+                        sync_path: Path::new(&default).join("refs"),
+                        source: io::Error::other("test sync failure"),
+                    }),
+                }),
+                false,
+            ),
+        ] {
+            let name = destination.unwrap_or("<source-derived name>");
+            let message = format!(
+                "Failed to copy image {source:?} from {from} to {default} as {name:?}: {error}"
+            );
+            let expected = if unsupported {
+                AppError::UnsupportedInput(message)
+            } else {
+                AppError::Runtime(message)
+            };
+            let mapped = image_copy_error(
+                source,
+                destination,
+                Path::new(from),
+                Path::new(&default),
+                error,
+            );
+            assert_eq!(mapped, expected);
+            let runtime = FakeContainerRuntime::new();
+            let store = FakeHpcStore {
+                copy_result: RefCell::new(Some(Err(mapped))),
+                ..FakeHpcStore::new(&runtime)
+            };
+            let deps = AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &CopyTestUser)
+            };
+            let error = execute_command(
+                CommandSpec::ImageCopy {
+                    source: source.into(),
+                    destination: destination.map(str::to_owned),
+                    from_store: Some(from.into()),
+                    to_store: None,
+                    replace: false,
+                },
+                &deps,
+            )
+            .unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(store.copy_calls.borrow().len(), 1);
+            assert_eq!(runtime.calls(), ["hpc_copy"]);
+            assert!(store.paths.borrow().is_empty());
         }
     }
 
