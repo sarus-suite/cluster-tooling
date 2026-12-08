@@ -933,9 +933,6 @@ fn append_listing_diagnostics(output: &mut AppOutput, source: &str, diagnostics:
     }
 }
 
-// FIXME: When raster supports the path for the HPC imagestore it should not be necessary
-// to pass an ExecOptions arg: the override would be resolved in the caller and contained
-// in the Config object, as it is for parallax path
 fn images_command(
     config: &Config,
     deps: &AppDeps<'_>,
