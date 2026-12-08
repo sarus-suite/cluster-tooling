@@ -7,7 +7,9 @@ pub fn install(directory: &Path, path: &Path, name: &str) {
     let script = TOOL
             .replace(
                 "directory = pathlib.Path(os.environ[\"PULL_FIXTURE\"])",
-                &format!("directory = pathlib.Path({root})"),
+                &format!(
+                    "directory = pathlib.Path({root})\nos.environ.pop(\"EXPECTED_REFERENCE\", None)"
+                ),
             )
             .replace(
                 "tool = pathlib.Path(sys.argv[0]).name",

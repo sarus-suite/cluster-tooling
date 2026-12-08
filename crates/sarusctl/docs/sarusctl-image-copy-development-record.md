@@ -84,3 +84,25 @@ design because they require Podman, Parallax, and host configuration.
 
 **Status.** Stage 2 is complete with no unresolved issues at this gate.
 Stage 3 verifies the command against real local stores.
+
+## Stage 3 — Verify the command against real local stores
+
+Implemented and verified in the working tree on `sarusctl-image-copy` at
+`16c1276ce28855a58449a8632a6b6c2a818ffd84`.
+
+Four integration tests run the `sarusctl` binary against real local HPC stores
+with the controlled Skopeo fixture. They cover the overridden default source,
+two explicit endpoints, the ignored destination digest warning, identical-content
+collision, replacement with a different manifest, and same-store alias
+rejection. They resolve committed refs through `Store`, check the fixture log
+for local OCI transfers, and verify that the runtime directory stays empty and
+the Parallax store stays absent.
+
+| Command | Exit code | Outcome |
+| --- | ---: | --- |
+| `cargo test --locked -p sarusctl --test image_copy` | 0 | 4 passed, 0 ignored |
+| `cargo fmt -p sarusctl -- --check` | 0 | Passed |
+| `git diff --check` | 0 | Passed |
+
+**Status.** Stage 3 is complete with all checks run and no unresolved issues.
+Stage 4 updates the README and runs the final gate.
