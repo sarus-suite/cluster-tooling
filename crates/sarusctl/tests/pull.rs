@@ -169,7 +169,11 @@ fn pull_validates_syntax_before_setup_and_rejects_invalid_store_paths() {
         .args(["pull", SOURCE])
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("failed to open provisioner lock"));
+        .stderr(
+            predicate::str::contains("invalid HPC image-store parent store location").and(
+                predicate::str::contains("location exists but is not a directory"),
+            ),
+        );
     assert!(fixture.root().join("blocked-parent").is_file());
     assert!(!fixture.root().join("blocked-parent/store").exists());
     assert!(fixture.calls().is_empty());
