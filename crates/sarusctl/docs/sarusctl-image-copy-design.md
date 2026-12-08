@@ -59,7 +59,7 @@ Document that at least one endpoint must be explicit. Use Clap constraints where
 
 ## 3. Store selection and defaults
 
-The effective default store is the configured HPC image store, overridden by the existing top-level `--hpc-image-store` option when supplied. The two explicit endpoints override that default independently. The CLI loads the configuration and applies its existing override logic, then passes the optional explicit paths to `ImageService` for endpoint resolution. Do not introduce a second interpretation of the global override.
+The effective default store is the configured HPC image store, overridden by the existing top-level `--hpc-image-store` option when supplied. The two explicit endpoints override that default independently. After loading configuration and applying the existing overrides, sarusctl validates the explicit endpoint paths and fills any omitted endpoint from the effective default. It passes both resulting paths to `ImageService`.
 
 Assuming A is the effective default and A, B, C are distinct stores:
 
@@ -73,7 +73,7 @@ Assuming A is the effective default and A, B, C are distinct stores:
 | omitted | A | Error: same store |
 | B | B | Error: same store |
 
-When both endpoint paths are explicit, the effective default is not an endpoint and must not be inspected, initialized or locked for copy. Configuration may still be loaded for tool settings.
+With two explicit endpoints, the copy operates only on those stores. `ImageService::new` still constructs the configured default's store handle and derives its lock path from configuration. This construction performs no store inspection, initialization or locking.
 
 Reuse the existing sarusctl policy for explicit HPC store paths: nonempty, absolute, valid UTF-8 (as in `apply_cli_store_overrides()`). The underlying Store maintains its existing path rules and Skopeo OCI transport validation (including the current colon limitation). Do not implement additional filesystem identity or canonicalization logic in sarusctl. Same-store detection, including aliases and permanent lock-file identity, belongs to Store. Preserve the underlying contextual error rather than reporting success for a copy that did not occur.
 
@@ -173,10 +173,10 @@ The baseline sarusctl uses `ImageServiceOps` and `RealImageServiceOps` as its ap
 
 Introduce the nested Clap `image` command group, map `image copy` to a dedicated `CommandSpec`, and dispatch through the existing configuration-loading and override path. The copy command must:
 
-1. Validate the CLI shape and explicit endpoint path options using the existing sarusctl policy.
-2. Pass the original `SOURCE` and optional `DESTINATION` strings, optional explicit endpoint paths, effective configuration and copy options through the new `ImageServiceOps` operation. Set `CopyOptions.replace` according to `--replace` and leave `notes: None` to inherit source notes.
-3. The real adapter constructs `ImageService` from the supplied config and invokes `ImageService::copy_image()` with those unchanged values. The service owns endpoint resolution, normalization, configured Skopeo and destination provisioner locking; Store owns operational coordination and storage guarantees.
-4. Convert the returned report or error into normal sarusctl output and status. No mutable tag re-resolution or extra runtime action is needed.
+1. Require at least one explicit endpoint and validate the supplied paths using the existing sarusctl policy. Use the effective default for the omitted endpoint.
+2. Pass the original `SOURCE` and optional `DESTINATION` strings, both effective endpoints as `&Path`, the effective configuration, and copy options through `ImageServiceOps::copy_image`. Set `CopyOptions.replace` according to `--replace` and leave `notes: None` to inherit source notes.
+3. The real adapter constructs `ImageService` from the supplied config and passes both paths as `Some` to `ImageService::copy_image()`. ImageService owns reference normalization, configured Skopeo and destination provisioner locking. Store owns filesystem identity checks, transfer coordination and storage guarantees.
+4. The adapter maps typed service errors to `AppError` using the same endpoint paths. The command handler uses the copy report and those paths for success output.
 
 The prerequisite service contract is conceptually:
 
@@ -191,7 +191,7 @@ pub fn copy_image(
 ) -> ProvisionResult<CopyReport>;
 ```
 
-`CopyReport` contains the committed `local_ref`, `stored_root`, `content` and `ignored_destination_digest`. Adjust adapter signatures to the actual service API without changing these semantics. Extend the existing fake service/test implementation to cover the new operation and propagate its results.
+`CopyReport` contains the committed `local_ref`, `stored_root`, `content` and `ignored_destination_digest`. The sarusctl adapter returns `Result<CopyReport, AppError>`. The fake captures both effective endpoint paths and returns the same application-level result type.
 
 Do not call `pull_command()`, `ensure_image()`, `pull_image()`, `import_image()`, `prepare_runtime_store()` or create a temporary runtime directory. The copy path does not need a Podman context or Parallax migration/cleanup. Do not acquire provisioner/store locks or initialize directories in sarusctl. The service acquires the actual destination's provisioner lock using its existing parent creation and lock policies; the source receives no provisioner lock, and the unrelated configured default is untouched.
 
@@ -215,7 +215,7 @@ Copied image
   Digest: sha256:...
 ```
 
-The path display may use the effective input endpoints (explicit path or configured default); do not represent these as verified canonical paths unless the service actually returns that information. This is presentation only, not a second authoritative endpoint resolution or an identity check. Use the actual `CopyReport.local_ref` and `stored_root` for the result. Do not display an unnormalized raw argument as the committed destination identity. If `ignored_destination_digest` is present, emit a clear diagnostic that the supplied destination digest was ignored, distinct from the actual preserved source root. Follow existing progress, stderr and verbosity conventions; no new structured-output mode is required.
+Display the same effective endpoint paths passed to the adapter, preserving their input spelling. Use the actual `CopyReport.local_ref` and `stored_root` for the committed reference and manifest digest. If `ignored_destination_digest` is present, emit a clear stderr diagnostic that the supplied destination digest was ignored. Follow existing progress, stderr and verbosity conventions.
 
 Report invalid selectors, missing images, same-store rejection, collision and operational errors with useful endpoint/reference context. Preserve typed service/store failure information in existing application error mapping. A progress message may include the raw request as such, but references used by the operation or reported as stored identities must reflect the service's normalized values and returned report.
 
@@ -224,7 +224,7 @@ Report invalid selectors, missing images, same-store rejection, collision and op
 Use existing sarusctl parser/CLI and dependency-injection test patterns. The component tests should establish:
 
 1. The `image copy` command group is visible in help; `SOURCE` is required and `DESTINATION` optional. At least one endpoint flag is required. Reject invalid explicit paths under existing CLI validation. Existing top-level commands and help remain compatible.
-2. Both copy directions involving the default, two explicit endpoints, and a top-level default override. Verify the effective configuration and explicit endpoints passed to the service. Do not access a default store unrelated to the transfer.
+2. Both copy directions involving the default, two explicit endpoints, and a top-level default override. Verify the effective configuration and both endpoint paths passed to the adapter. With two explicit endpoints, verify that only those stores participate in the transfer.
 3. Raw reference strings reach the service unchanged, including bare names, short names, registry ports, tag-plus-digest input and explicit digest destinations. Omitted destination stays `None`. Do not mock normalization into the sarusctl handler; the service tests establish actual normalization/naming. Verify normalized committed ref, manifest digest and ignored-digest diagnostic returned by the service are presented correctly.
 4. `--replace` maps to the copy options with notes absent, and errors from the service (invalid normalized input, missing source, same-store alias, collision and post-publication failure) are surfaced without being turned into success. Existing status conventions hold.
 5. No Podman, Parallax setup, job-local runtime allocation, pull, runtime cleanup or unrelated store access occurs along the copy command path. Existing `pull`, `images`, `rmi`, `run` behavior is unchanged.

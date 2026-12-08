@@ -28,3 +28,33 @@ configuration.
 
 **Status.** Stage 0 is complete. Next is Stage 1, implementing copy dispatch
 through `ImageService`.
+
+## Stage 1 — Implement copy dispatch through ImageService
+
+Implemented and verified in the working tree on `sarusctl-image-copy` at
+`ea660792f2691e997b486d1aa7cb7655cf56be5a`.
+
+`CommandSpec::ImageCopy` loads configuration and invokes the copy handler.
+The handler validates explicit endpoints, fills an omitted endpoint from the
+effective configured HPC store, and forwards both paths and the raw references
+to the adapter. The adapter passes both paths as explicit endpoints to
+`ImageService`. The success summary uses the committed reference and digest
+from the service report. The real adapter converts typed service errors to
+`AppError` with the original diagnostic, including warnings that publication
+may already be visible.
+
+| Command | Exit code | Outcome |
+| --- | ---: | --- |
+| `cargo test --locked -p sarusctl --lib` | 0 | 65 passed, 0 ignored |
+| `cargo test --locked -p sarusctl --no-fail-fast` | 0 | 101 passed, 3 ignored |
+| `cargo fmt -p sarusctl -- --check` | 0 | Passed |
+| `git diff --check` | 0 | Passed |
+
+The three runtime smoke tests were ignored by design because they require
+Podman, Parallax, and host configuration.
+
+After the adapter refactor, `cargo test --locked -p sarusctl --lib` passed all
+66 tests. Formatting and diff checks passed.
+
+**Status.** Stage 1 is complete with no unresolved issues at this gate.
+Stage 2 adds and verifies the Clap command.
