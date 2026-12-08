@@ -2183,7 +2183,7 @@ spec:
         options: CopyOptions,
     }
 
-    struct FakeHpcStore {
+    struct FakeImageServiceOps {
         list_report: Result<ListReport, AppError>,
         calls: Rc<RefCell<Vec<String>>>,
         paths: RefCell<Vec<PathBuf>>,
@@ -2195,7 +2195,7 @@ spec:
         copy_result: RefCell<Option<Result<CopyReport, AppError>>>,
     }
 
-    impl FakeHpcStore {
+    impl FakeImageServiceOps {
         fn new(runtime: &FakeContainerRuntime) -> Self {
             Self {
                 list_report: Ok(ListReport {
@@ -2239,7 +2239,7 @@ spec:
         }
     }
 
-    impl ImageServiceOps for FakeHpcStore {
+    impl ImageServiceOps for FakeImageServiceOps {
         fn ensure_image(
             &self,
             config: &Config,
@@ -2407,7 +2407,7 @@ spec:
             ),
         ] {
             let runtime = FakeContainerRuntime::new();
-            let store = FakeHpcStore {
+            let store = FakeImageServiceOps {
                 copy_result: RefCell::new(Some(Ok(CopyReport {
                     local_ref: hpc_image_store::LocalRef::new(local_ref).unwrap(),
                     stored_root: root.parse().unwrap(),
@@ -2423,7 +2423,7 @@ spec:
                     },
                     ignored_destination_digest: ignored_digest.map(|value| value.parse().unwrap()),
                 }))),
-                ..FakeHpcStore::new(&runtime)
+                ..FakeImageServiceOps::new(&runtime)
             };
             let deps = AppDeps {
                 image_service: &store,
@@ -2492,7 +2492,7 @@ spec:
 
         let raster = FakeRasterOps::new(sample_config());
         let runtime = FakeContainerRuntime::new();
-        let store = FakeHpcStore::new(&runtime);
+        let store = FakeImageServiceOps::new(&runtime);
         let deps = AppDeps {
             image_service: &store,
             ..mock_deps(&raster, &runtime, &CopyTestUser)
@@ -2701,9 +2701,9 @@ spec:
             );
             assert_eq!(mapped, expected);
             let runtime = FakeContainerRuntime::new();
-            let store = FakeHpcStore {
+            let store = FakeImageServiceOps {
                 copy_result: RefCell::new(Some(Err(mapped))),
-                ..FakeHpcStore::new(&runtime)
+                ..FakeImageServiceOps::new(&runtime)
             };
             let deps = AppDeps {
                 image_service: &store,
@@ -2749,9 +2749,9 @@ spec:
         let digest = format!("sha256:{}", "abcdef0123456789".repeat(4));
         let mut report = hpc_store_inventory(hpc_image_store::ListStatus::Unverified);
         report.entries[0].stored_root = Some(digest.parse().unwrap());
-        let store = FakeHpcStore {
+        let store = FakeImageServiceOps {
             list_report: Ok(report),
-            ..FakeHpcStore::new(&runtime)
+            ..FakeImageServiceOps::new(&runtime)
         };
         let deps = AppDeps {
             image_service: &store,
@@ -2777,9 +2777,9 @@ spec:
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
-        let store = FakeHpcStore {
+        let store = FakeImageServiceOps {
             list_report: Ok(hpc_store_inventory(hpc_image_store::ListStatus::Unverified)),
-            ..FakeHpcStore::new(&runtime)
+            ..FakeImageServiceOps::new(&runtime)
         };
         let deps = AppDeps {
             image_service: &store,
@@ -2802,7 +2802,7 @@ spec:
                 .into_owned();
             let raster = FakeRasterOps::new(config);
             let runtime = FakeContainerRuntime::new();
-            let store = FakeHpcStore::new(&runtime);
+            let store = FakeImageServiceOps::new(&runtime);
             let user = FakeUserContext {
                 user: CurrentUser { uid: 1, gid: 1 },
             };
@@ -2851,7 +2851,7 @@ spec:
     fn podman_pull_delegates_import_without_the_transport_prefix() {
         let raster = FakeRasterOps::new(sample_config());
         let runtime = FakeContainerRuntime::new();
-        let store = FakeHpcStore::new(&runtime);
+        let store = FakeImageServiceOps::new(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -2912,9 +2912,9 @@ spec:
     fn pull_returns_refresh_failure_without_reimplementing_its_stages() {
         let raster = FakeRasterOps::new(sample_config());
         let runtime = FakeContainerRuntime::new();
-        let store = FakeHpcStore {
+        let store = FakeImageServiceOps {
             failure: Some("refresh"),
-            ..FakeHpcStore::new(&runtime)
+            ..FakeImageServiceOps::new(&runtime)
         };
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
@@ -2951,7 +2951,7 @@ spec:
             config.parallax_imagestore = parallax.to_string_lossy().into_owned();
             let raster = FakeRasterOps::new(config);
             let runtime = FakeContainerRuntime::new();
-            let store = FakeHpcStore::new(&runtime);
+            let store = FakeImageServiceOps::new(&runtime);
             let user = FakeUserContext {
                 user: CurrentUser { uid: 1, gid: 1 },
             };
@@ -3002,7 +3002,7 @@ spec:
             config.hooks.parallax_imagestore_create = "/missing/hook".into();
             let raster = FakeRasterOps::new(config);
             let runtime = FakeContainerRuntime::new();
-            let store = FakeHpcStore::new(&runtime);
+            let store = FakeImageServiceOps::new(&runtime);
             let user = FakeUserContext {
                 user: CurrentUser { uid: 1, gid: 1 },
             };
@@ -3030,7 +3030,7 @@ spec:
     fn rmi_rejects_invalid_store_overrides_before_delegation() {
         let raster = FakeRasterOps::new(sample_config());
         let runtime = FakeContainerRuntime::new();
-        let store = FakeHpcStore::new(&runtime);
+        let store = FakeImageServiceOps::new(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -3060,7 +3060,7 @@ spec:
     fn rmi_propagates_image_service_errors_without_retrying() {
         let raster = FakeRasterOps::new(sample_config());
         let runtime = FakeContainerRuntime::new();
-        let mut store = FakeHpcStore::new(&runtime);
+        let mut store = FakeImageServiceOps::new(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -3087,7 +3087,7 @@ spec:
             .render_results
             .insert(String::from("job.edf"), Ok(sample_edf("alpine:3.22")));
         let runtime = FakeContainerRuntime::new();
-        let store = FakeHpcStore::for_run(&runtime);
+        let store = FakeImageServiceOps::for_run(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -3122,7 +3122,7 @@ spec:
             .render_results
             .insert("job.edf".into(), Ok(sample_edf("alpine:3.22")));
         let runtime = FakeContainerRuntime::new().with_run_rootdir_creation();
-        let store = FakeHpcStore::for_run(&runtime);
+        let store = FakeImageServiceOps::for_run(&runtime);
         let resolved = test_digest("alpine:3.22");
         let user = FakeUserContext {
             user: unique_test_user(),
@@ -3177,9 +3177,9 @@ spec:
                 .render_results
                 .insert("job.edf".into(), Ok(sample_edf(image)));
             let runtime = FakeContainerRuntime::new();
-            let store = FakeHpcStore {
+            let store = FakeImageServiceOps {
                 failure: (failure == "ensure").then_some("ensure"),
-                ..FakeHpcStore::for_run(&runtime)
+                ..FakeImageServiceOps::for_run(&runtime)
             };
             let user = FakeUserContext {
                 user: unique_test_user(),
@@ -3246,7 +3246,7 @@ spec:
             .render_results
             .insert(String::from("job.edf"), Ok(edf));
         let runtime = FakeContainerRuntime::new();
-        let store = FakeHpcStore::for_run(&runtime);
+        let store = FakeImageServiceOps::for_run(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -3291,7 +3291,7 @@ spec:
             .render_results
             .insert(String::from("job.edf"), Ok(sample_edf("alpine:3.22")));
         let runtime = FakeContainerRuntime::new().with_run_rootdir_creation();
-        let store = FakeHpcStore::for_run(&runtime);
+        let store = FakeImageServiceOps::for_run(&runtime);
         let user = unique_test_user();
 
         let output = execute_command(
@@ -3319,7 +3319,7 @@ spec:
             .render_results
             .insert(String::from("job.edf"), Ok(sample_edf("alpine:3.22")));
         let mut runtime = FakeContainerRuntime::new();
-        let store = FakeHpcStore::for_run(&runtime);
+        let store = FakeImageServiceOps::for_run(&runtime);
         runtime.run_result = Ok(127);
 
         let output = execute_command(
@@ -3355,7 +3355,7 @@ spec:
             .render_results
             .insert(String::from("job.edf"), Ok(sample_edf("alpine:3.22")));
         let mut runtime = FakeContainerRuntime::new().with_run_rootdir_creation();
-        let store = FakeHpcStore::for_run(&runtime);
+        let store = FakeImageServiceOps::for_run(&runtime);
         runtime.cleanup_container_result =
             Err(AppError::Runtime(String::from("cleanup still active")));
 
@@ -3394,8 +3394,8 @@ spec:
             .render_results
             .insert(String::from("job.edf"), Ok(sample_edf("alpine:3.22")));
         let runtime = FakeContainerRuntime::new();
-        let store = FakeHpcStore::for_run(&runtime);
-        let store = FakeHpcStore {
+        let store = FakeImageServiceOps::for_run(&runtime);
+        let store = FakeImageServiceOps {
             failure: Some("ensure"),
             ..store
         };
@@ -3452,7 +3452,7 @@ spec:
             Err(String::from("not an edf")),
         );
         let runtime = FakeContainerRuntime::new();
-        let store = FakeHpcStore::for_run(&runtime);
+        let store = FakeImageServiceOps::for_run(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -3527,9 +3527,9 @@ spec:
             Err(String::from("not an edf")),
         );
         let runtime = FakeContainerRuntime::new();
-        let store = FakeHpcStore {
+        let store = FakeImageServiceOps {
             failure: Some("ensure"),
-            ..FakeHpcStore::for_run(&runtime)
+            ..FakeImageServiceOps::for_run(&runtime)
         };
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
@@ -3576,7 +3576,7 @@ spec:
             Err(String::from("not an edf")),
         );
         let runtime = FakeContainerRuntime::new().with_run_rootdir_creation();
-        let store = FakeHpcStore::for_run(&runtime);
+        let store = FakeImageServiceOps::for_run(&runtime);
         let user = unique_test_user();
 
         let output = execute_command(
@@ -3622,7 +3622,7 @@ spec:
             Err(String::from("not an edf")),
         );
         let mut runtime = FakeContainerRuntime::new().with_run_rootdir_creation();
-        let store = FakeHpcStore::for_run(&runtime);
+        let store = FakeImageServiceOps::for_run(&runtime);
         runtime.kube_down_result = Err(AppError::Runtime(String::from("pod still active")));
 
         let err = execute_command(
@@ -3677,7 +3677,7 @@ spec:
             Err(String::from("not an edf")),
         );
         let mut runtime = FakeContainerRuntime::new().with_run_rootdir_creation();
-        let store = FakeHpcStore::for_run(&runtime);
+        let store = FakeImageServiceOps::for_run(&runtime);
         runtime.kube_play_result = Err(AppError::Runtime(String::from("play failed")));
 
         let err = execute_command(
@@ -3743,7 +3743,7 @@ spec:
             Err(String::from("not an edf")),
         );
         let runtime = FakeContainerRuntime::new();
-        let store = FakeHpcStore::for_run(&runtime);
+        let store = FakeImageServiceOps::for_run(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -3774,7 +3774,7 @@ spec:
         let config = sample_config();
         let raster = FakeRasterOps::new(config);
         let runtime = FakeContainerRuntime::new();
-        let store = FakeHpcStore::new(&runtime);
+        let store = FakeImageServiceOps::new(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -3805,7 +3805,7 @@ spec:
             .render_results
             .insert(String::from("job.edf"), Ok(sample_edf("alpine:3.22")));
         let runtime = FakeContainerRuntime::new();
-        let store = FakeHpcStore::for_run(&runtime);
+        let store = FakeImageServiceOps::for_run(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -3843,7 +3843,7 @@ spec:
                 Err(String::from("not an edf")),
             );
             let runtime = FakeContainerRuntime::new();
-            let store = FakeHpcStore::for_run(&runtime);
+            let store = FakeImageServiceOps::for_run(&runtime);
             let user = FakeUserContext {
                 user: CurrentUser { uid: 1, gid: 1 },
             };
