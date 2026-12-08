@@ -13,7 +13,7 @@ Run the commands in each gate from the workspace root.
 
 The [sarusctl image copy design](sarusctl-image-copy-design.md) defines the CLI
 contract and its [naming rules](sarusctl-image-copy-design.md#4-image-reference-handling-and-destination-semantics).
-The [ImageService development record](../../hpc-image-store/docs/archive/image-service-copy-development-record.md)
+The [ImageService development record](../../../hpc-image-store/docs/archive/image-service-copy-development-record.md)
 documents the implemented service contract and its validation.
 
 ## Stage 0. Establish the development record and baseline
@@ -107,7 +107,7 @@ still parse.
 ## Stage 3. Verify the command against real local stores
 
 Add `tests/image_copy.rs`. Use the existing
-[controlled Skopeo fixture](../../hpc-image-store/tests/fixtures/image-service-tools.py)
+[controlled Skopeo fixture](../../../hpc-image-store/tests/fixtures/image-service-tools.py)
 and public Store APIs to seed and inspect temporary stores. Run the actual
 `sarusctl` binary against ImageService and Store. Clear the fixture call log
 after seeding so assertions cover the copy invocation.
@@ -126,12 +126,12 @@ after seeding so assertions cover the copy invocation.
   Parallax store. Use the existing Store and ImageService suites for durability,
   recovery, and concurrency coverage.
 
-## Stage 4. Document and close out
+## Stage 4. Verify and archive
 
-Update the [sarusctl README](../README.md) with copy syntax and examples for both
-default-store directions, explicit endpoints, renaming, and replacement. Explain
-Docker-compatible normalization, digest naming, and how persistent copy differs
-from `pull` with runtime preparation.
+Leave the sarusctl README untouched. Verify the [design examples](sarusctl-image-copy-design.md#5-examples)
+against `sarusctl image copy --help` and the existing dispatch, CLI, and local-store
+tests. Check both default-store directions, two explicit endpoints, the top-level
+override, renaming, replacement, and digest naming.
 
 Run and record the final gate:
 
@@ -141,9 +141,12 @@ cargo test --locked -p sarusctl --no-fail-fast
 cargo clippy --locked -p sarusctl --all-targets --no-deps -- -D warnings
 cargo fmt -p sarusctl -- --check
 git diff --check
+cargo test --locked -p hpc-image-store --test image_service_provisioning copy
 ```
 
-Require all copy gates to pass and check for new regression failures. Verify the
-documentation examples against the tested CLI behavior. Record any reproduced
-baseline exception or unavailable check in the development record before
-closing out the feature.
+Require the copy gates to pass and resolve new regressions. Record the tested
+revision, exact commands, outcomes, and any reproduced baseline exception or
+unavailable check in the development record. Compare with the corrected Stage 0
+baseline. Once the gate passes, move the design, this plan, and the development
+record together into `crates/sarusctl/docs/archive/`. Verify the archived links
+and formatting, and confirm the README has no diff.

@@ -1,6 +1,6 @@
 # sarusctl: HPC image store copy interface
 
-**Status:** Consolidated CLI design; implementation pending. Supersedes the earlier `oci-cas`-based sarusctl copy design.
+**Status:** Implemented. This design supersedes the earlier `oci-cas`-based sarusctl copy design.
 
 **Component:** `crates/sarusctl` — end-user command-line interface and `ImageServiceOps` integration.
 
@@ -231,7 +231,7 @@ Use existing sarusctl parser/CLI and dependency-injection test patterns. The com
 
 Add a focused end-to-end CLI smoke test using the actual service/store when the prerequisite transfer fixture is available; do not duplicate the Store's detailed concurrency, durability and recovery suites in sarusctl. Run the relevant sarusctl crate checks, tests, formatting and diff validation. Document any unavailable integration harness or skipped check rather than claiming validation.
 
-Update sarusctl's README/user-facing command documentation with syntax, examples, normalization, default endpoint rules, replacement behavior and the distinction from `pull`. Keep future image commands, HPC-store `pull` transport and unrelated changes out of the implementation plan.
+Use `sarusctl image copy --help` for syntax and endpoint defaults. This design documents examples, normalization, replacement behavior and the distinction from `pull`. Keep future image commands, HPC-store `pull` transport and unrelated changes out of the implementation plan.
 
 ## 9. Source anchors
 
