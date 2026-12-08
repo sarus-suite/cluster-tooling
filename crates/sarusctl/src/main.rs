@@ -1,6 +1,6 @@
 mod logging;
 
-use clap::{ArgAction, Parser, Subcommand};
+use clap::{ArgAction, ArgGroup, Parser, Subcommand};
 use sarusctl::{
     AppDeps, CommandSpec, ExecOptions, FormatOutput, RealContainerRuntime, RealImageServiceOps,
     RealRasterOps, RealUserContext, execute_command_with_options, format_output,
@@ -62,6 +62,9 @@ enum Command {
         #[arg(long)]
         digests: bool,
     },
+    /// Manage images in HPC stores
+    #[command(subcommand)]
+    Image(ImageCommand),
     /// Pull into the HPC store, resolve and export to Podman, then migrate to Parallax
     Pull { image: String },
     /// Remove an explicitly tagged image from the HPC and Parallax stores
@@ -76,12 +79,56 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum ImageCommand {
+    /// Copy an image between two HPC stores
+    #[command(
+        after_help = "Supply at least one of --from-store and --to-store. Both may be supplied.\n\
+                      An omitted endpoint uses the HPC store from configuration files.\n\
+                      Override that default with the top-level --hpc-image-store option.",
+        group(ArgGroup::new("endpoints")
+            .args(["from_store", "to_store"])
+            .required(true)
+            .multiple(true))
+    )]
+    Copy {
+        /// Source image reference
+        #[arg(value_name = "SOURCE")]
+        source: String,
+        /// Destination image reference (defaults to the name and tag derived from the source)
+        #[arg(value_name = "DESTINATION")]
+        destination: Option<String>,
+        /// Source HPC store
+        #[arg(long, value_name = "PATH")]
+        from_store: Option<PathBuf>,
+        /// Destination HPC store
+        #[arg(long, value_name = "PATH")]
+        to_store: Option<PathBuf>,
+        /// Replace an existing destination reference
+        #[arg(long)]
+        replace: bool,
+    },
+}
+
 impl From<Command> for CommandSpec {
     fn from(value: Command) -> Self {
         match value {
             Command::Validate { filepath, output } => CommandSpec::Validate { filepath, output },
             Command::Render { filepath, output } => CommandSpec::Render { filepath, output },
             Command::Images { digests } => CommandSpec::Images { digests },
+            Command::Image(ImageCommand::Copy {
+                source,
+                destination,
+                from_store,
+                to_store,
+                replace,
+            }) => CommandSpec::ImageCopy {
+                source,
+                destination,
+                from_store,
+                to_store,
+                replace,
+            },
             Command::Pull { image } => CommandSpec::Pull { image },
             Command::Rmi { image } => CommandSpec::Rmi { image },
             Command::Run {

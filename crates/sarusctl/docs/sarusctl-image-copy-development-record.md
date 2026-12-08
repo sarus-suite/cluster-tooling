@@ -58,3 +58,29 @@ After the adapter refactor, `cargo test --locked -p sarusctl --lib` passed all
 
 **Status.** Stage 1 is complete with no unresolved issues at this gate.
 Stage 2 adds and verifies the Clap command.
+
+## Stage 2 — Expose and verify the CLI syntax
+
+Implemented and verified in the working tree on `sarusctl-image-copy` at
+`8455dab8e7472d7c0fd2f7119267442b0929614d`.
+
+Clap exposes `sarusctl image copy` with a required source, optional
+destination, one or both endpoint flags, and `--replace`. Copy help explains
+the default for an omitted endpoint and the top-level `--hpc-image-store`
+override. Parser and binary tests verify argument forwarding, usage errors
+with exit 2, and endpoint validation errors with exit 1.
+
+| Command | Exit code | Outcome |
+| --- | ---: | --- |
+| `cargo test --locked -p sarusctl --test cli` | 0 | 18 passed, 0 ignored |
+| `cargo test --locked -p sarusctl --no-fail-fast` | 0 | 107 passed, 3 ignored |
+| `cargo fmt -p sarusctl -- --check` | 0 | Passed |
+| `git diff --check` | 0 | Passed |
+
+Both test commands ran with write access to the configured Cargo target
+directory after the first CLI gate attempt exited 101 because that directory
+was read-only in the sandbox. The three runtime smoke tests were ignored by
+design because they require Podman, Parallax, and host configuration.
+
+**Status.** Stage 2 is complete with no unresolved issues at this gate.
+Stage 3 verifies the command against real local stores.
