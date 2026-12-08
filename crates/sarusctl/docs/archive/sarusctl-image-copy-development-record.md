@@ -105,4 +105,37 @@ the Parallax store stays absent.
 | `git diff --check` | 0 | Passed |
 
 **Status.** Stage 3 is complete with all checks run and no unresolved issues.
-Stage 4 updates the README and runs the final gate.
+Stage 4 runs the final gate and archives the feature documents.
+
+## Stage 4 — Verify and archive
+
+Ran the final gate on `sarusctl-image-copy` at
+`e2e32d6a7e17e8a964fa8abfd6538344a7a5f16f`, with only closeout documentation edits
+in the working tree. The revised closeout leaves the README untouched and
+archives the three feature documents together.
+
+| Command | Exit code | Outcome |
+| --- | ---: | --- |
+| `cargo check --locked -p sarusctl` | 0 | Passed |
+| `cargo test --locked -p sarusctl --no-fail-fast` | 0 | 111 passed (including 4 local-store copy tests), 3 ignored |
+| `cargo clippy --locked -p sarusctl --all-targets --no-deps -- -D warnings` | 0 | Passed |
+| `cargo fmt -p sarusctl -- --check` | 0 | Passed |
+| `git diff --check` | 0 | Passed |
+| `cargo test --locked -p hpc-image-store --test image_service_provisioning copy` | 0 | 13 passed, 1 ignored, 11 filtered out |
+| `cargo run --locked -p sarusctl -- image copy --help` | 0 | Confirmed arguments, flags, and endpoint defaults |
+
+The initial `sarusctl` test and Clippy runs exited 101 because the configured
+Cargo target directory was read-only in the sandbox. Both passed with write
+access to that directory. The three runtime smoke tests require Podman,
+Parallax, and host configuration and remain ignored by design. The ImageService
+suite exercised the ignored `copy_lock_worker` helper in subprocesses.
+
+Checked the design examples against CLI help and the passing dispatch,
+CLI, local-store, and ImageService tests. Dispatch covers both default-store
+directions. The local-store tests cover the top-level override, two explicit
+endpoints, renaming, digest preservation, and replacement. The ImageService
+tests cover digest selection and destination naming.
+
+**Status.** Stage 4 is complete. The pull validation test passed against the
+corrected Stage 0 baseline. All required checks passed and no new regressions
+were observed.
