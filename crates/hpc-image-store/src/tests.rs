@@ -184,9 +184,11 @@ fn metadata_round_trips_and_checks_versions() {
 fn image_selectors_preserve_components_and_validate_named_references() {
     use crate::ImageSelector;
     let root = digest();
+    let hex_repository = "b".repeat(64);
     for (reference, name, tag) in [
         ("tool:Release_1", "tool", Some("Release_1")),
         ("tool", "tool", None),
+        (hex_repository.as_str(), hex_repository.as_str(), None),
         (
             "registry.example:5000/team/tool:old",
             "registry.example:5000/team/tool",
