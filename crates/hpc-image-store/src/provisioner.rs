@@ -211,13 +211,13 @@ impl<'a> ImageService<'a> {
     /// Remove an exact tagged reference from Parallax and the authoritative image store.
     /// Runtime cleanup happens first, so its failure leaves the authoritative ref retryable.
     pub fn remove_image(&self, reference: &str) -> ProvisionResult<RemoveReport> {
-        let reference = LocalRef::new(reference)?;
+        let selector = Self::normalized_selector(reference)?;
+        let reference = LocalRef::new(selector.as_str())?;
         let _mutation_lock = ProvisionLock::acquire(&self.lock_path)?;
 
         // Resolve before touching Parallax so a missing or damaged
         // reference has no runtime-store side effects. Provisioning migrates the
         // digest selector, so use that same identity for removal.
-        let selector = ImageSelector::new(reference.to_string())?;
         let resolved = self
             .store
             .resolve(&selector)?

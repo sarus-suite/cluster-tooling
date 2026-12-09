@@ -1038,8 +1038,11 @@ fn pull_command(
 }
 
 fn rmi_command(image: &str, config: &Config, deps: &AppDeps<'_>) -> Result<AppOutput, AppError> {
-    deps.image_service.remove_image(config, image)?;
-    Ok(AppOutput::success(""))
+    let report = deps.image_service.remove_image(config, image)?;
+    Ok(AppOutput::success(format!(
+        "Removed image {}",
+        report.local_ref
+    )))
 }
 
 fn image_copy_command(
