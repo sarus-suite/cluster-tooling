@@ -131,7 +131,9 @@ pub enum Error {
     },
     #[error("invalid local reference {value:?}: {reason}")]
     InvalidRef { value: String, reason: &'static str },
-    #[error("invalid SHA-256 digest {0:?}")]
+    #[error(
+        "invalid SHA-256 digest {0:?}; expected form is 'sha256:' followed by 64 lowercase hex characters"
+    )]
     InvalidDigest(String),
     #[error("invalid encoded reference: {0}")]
     InvalidEncoding(&'static str),

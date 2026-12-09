@@ -310,11 +310,18 @@ impl ImageServiceOps for RealImageServiceOps {
 
 fn image_provision_error(image: &str, error: ProvisionError) -> AppError {
     match error {
-        error @ ProvisionError::Store(ImageStoreError::InvalidSelector { .. }) => {
-            AppError::UnsupportedInput(format!(
-                "Error constructing selector for image {image}: {error}"
-            ))
+        error @ ProvisionError::InvalidReference { .. } => {
+            AppError::UnsupportedInput(error.to_string())
         }
+        // Intercepting 'InvalidDigest' is useful because hpc-image-store
+        // requires lowercase sha256, but the OCI parser used by ImageService
+        // for shortname normalization accepts more formats (e.g. sha512 with capital letters).
+        // Such digests do not trigger a ProvisionError, but will fail inside hpc-image-store.
+        error @ ProvisionError::Store(
+            ImageStoreError::InvalidSelector { .. } | ImageStoreError::InvalidDigest(_),
+        ) => AppError::UnsupportedInput(format!(
+            "Error constructing selector for image {image}: {error}"
+        )),
         error => AppError::Runtime(error.to_string()),
     }
 }
@@ -981,20 +988,11 @@ enum PullSource {
 
 impl PullSource {
     fn parse(reference: &str) -> Result<Self, AppError> {
-        let (reference, podman) = match reference.strip_prefix("podman:") {
-            Some(reference) => (reference, true),
-            None => (reference, false),
-        };
-        let selector = ImageSelector::new(reference).map_err(|error| {
-            AppError::UnsupportedInput(format!(
-                "Error constructing selector for image {reference}: {error}"
-            ))
-        })?;
-        Ok(if podman {
-            Self::Podman(selector)
-        } else {
-            Self::Registry(selector)
-        })
+        match reference.strip_prefix("podman:") {
+            Some(payload) => ImageService::normalized_selector(payload).map(Self::Podman),
+            None => ImageService::normalized_selector(reference).map(Self::Registry),
+        }
+        .map_err(|error| image_provision_error(reference, error))
     }
 }
 
@@ -2880,31 +2878,27 @@ spec:
     }
 
     #[test]
-    fn pull_source_selects_transport_and_validates_payload() {
-        for image in [
-            "alpine:3.22",
-            "oci:latest",
-            "registry.example:5000/tool:release",
+    fn pull_source_selects_transport_and_normalizes_payload() {
+        let digest = format!("localhost/tool@sha256:{}", "a".repeat(64));
+        for (image, canonical) in [
+            ("alpine", "docker.io/library/alpine:latest"),
+            ("alpine:3.22", "docker.io/library/alpine:3.22"),
+            ("oci:latest", "docker.io/library/oci:latest"),
+            (
+                "registry.example:5000/tool:release",
+                "registry.example:5000/tool:release",
+            ),
+            (digest.as_str(), digest.as_str()),
         ] {
+            let selector = ImageSelector::new(canonical).unwrap();
             assert_eq!(
                 PullSource::parse(image).unwrap(),
-                PullSource::Registry(ImageSelector::new(image).unwrap())
+                PullSource::Registry(selector.clone())
             );
             assert_eq!(
                 PullSource::parse(&format!("podman:{image}")).unwrap(),
-                PullSource::Podman(ImageSelector::new(image).unwrap())
+                PullSource::Podman(selector)
             );
-        }
-        let digest = format!("localhost/tool@sha256:{}", "a".repeat(64));
-        assert_eq!(
-            PullSource::parse(&format!("podman:{digest}")).unwrap(),
-            PullSource::Podman(ImageSelector::new(&digest).unwrap())
-        );
-        for image in ["podman:", "podman:alpine", "podman://alpine:3.22"] {
-            assert!(matches!(
-                PullSource::parse(image),
-                Err(AppError::UnsupportedInput(_))
-            ));
         }
     }
 
@@ -2932,45 +2926,10 @@ spec:
         .unwrap_err();
 
         assert!(error.to_string().contains("HPC store refresh failed"));
-        assert_eq!(runtime.calls(), vec!["hpc_refresh:alpine:3.22"]);
-    }
-
-    #[test]
-    fn pull_rejects_invalid_input_before_setup_or_transfers() {
-        for image in [
-            "alpine",
-            "docker://alpine:3.22",
-            "alpine@sha256:abc",
-            "podman:",
-            "podman:alpine",
-            "podman://alpine:3.22",
-        ] {
-            let temp = tempdir().unwrap();
-            let mut config = sample_config();
-            let parallax = temp.path().join("parallax");
-            config.parallax_imagestore = parallax.to_string_lossy().into_owned();
-            let raster = FakeRasterOps::new(config);
-            let runtime = FakeContainerRuntime::new();
-            let store = FakeImageServiceOps::new(&runtime);
-            let user = FakeUserContext {
-                user: CurrentUser { uid: 1, gid: 1 },
-            };
-            let result = execute_command(
-                CommandSpec::Pull {
-                    image: image.into(),
-                },
-                &AppDeps {
-                    image_service: &store,
-                    ..mock_deps(&raster, &runtime, &user)
-                },
-            );
-            assert!(
-                matches!(result, Err(AppError::UnsupportedInput(_))),
-                "{image}"
-            );
-            assert!(runtime.calls().is_empty());
-            assert!(!parallax.exists());
-        }
+        assert_eq!(
+            runtime.calls(),
+            vec!["hpc_refresh:docker.io/library/alpine:3.22"]
+        );
     }
 
     #[test]

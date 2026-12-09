@@ -148,18 +148,56 @@ fn pull_overrides_and_digest_inputs_use_the_selected_store() {
 }
 
 #[test]
-fn pull_validates_syntax_before_setup_and_rejects_invalid_store_paths() {
+fn pull_normalizes_short_names_for_registry_and_podman() {
+    let canonical = "docker.io/library/alpine:latest";
+    let selector = ImageSelector::new(canonical).unwrap();
+    for source in ["alpine", "podman:alpine"] {
+        let fixture = Fixture::new();
+        let resolved = format!(
+            "{}@{}",
+            selector.name(),
+            fs::read_to_string(fixture.root().join("root")).unwrap()
+        );
+        fixture
+            .command()
+            .env("EXPECTED_REFERENCE", &resolved)
+            .env("PODMAN_SOURCE", canonical)
+            .args(["pull", source])
+            .assert()
+            .success();
+        assert_eq!(
+            fixture.store("hpc-image-store").resolve(&selector).unwrap(),
+            Some(resolved)
+        );
+    }
+}
+
+#[test]
+fn pull_rejects_invalid_references_before_store_setup_or_transfers() {
     let fixture = Fixture::new();
-    fixture
-        .command()
-        .args(["pull", "alpine"])
-        .assert()
-        .code(1)
-        .stderr(predicate::str::contains(
-            "Error constructing selector for image alpine",
-        ));
-    assert!(fixture.calls().is_empty());
-    assert!(!fixture.root().join("parallax-store").exists());
+    for image in [
+        "alpine:",
+        "docker://alpine:3.22",
+        "alpine@sha256:abc",
+        "podman:",
+        "podman://alpine:3.22",
+    ] {
+        fixture
+            .command()
+            .args(["pull", image])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("invalid image reference"));
+        assert!(fixture.calls().is_empty());
+        assert!(!fixture.root().join("hpc-image-store").exists());
+        assert!(!fixture.root().join("parallax-store").exists());
+        assert!(!fixture.root().join("runtime/sarus-suite").exists());
+    }
+}
+
+#[test]
+fn pull_rejects_invalid_store_paths() {
+    let fixture = Fixture::new();
 
     fs::write(fixture.root().join("blocked-parent"), "file").unwrap();
     fixture

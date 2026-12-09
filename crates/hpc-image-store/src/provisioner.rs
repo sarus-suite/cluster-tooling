@@ -162,8 +162,8 @@ impl<'a> ImageService<'a> {
         if from_store.is_none() && to_store.is_none() {
             return Err(ProvisionError::MissingCopyEndpoint);
         }
-        let normalized_source = normalized_selector(source)?;
-        let normalized_destination = destination.map(normalized_selector).transpose()?;
+        let normalized_source = Self::normalized_selector(source)?;
+        let normalized_destination = destination.map(Self::normalized_selector).transpose()?;
 
         let source_store = from_store
             .map(StoreConfig::new)
@@ -241,7 +241,7 @@ impl<'a> ImageService<'a> {
         temporary_directory: &Path,
         acquisition: Acquisition,
     ) -> ProvisionResult<ImageSelector> {
-        let selector = normalized_selector(reference)?;
+        let selector = Self::normalized_selector(reference)?;
         // Cached fast lookup, return if in-cache, else continue to full path.
         if acquisition == Acquisition::CachedOrPull
             && let Some(reference) = self.cached_in_parallax(&selector, temporary_directory)?
@@ -568,18 +568,31 @@ impl<'a> ImageService<'a> {
             self.config.parallax_mp_logfile.clone(),
         )
     }
+
+    /// Use the oci-spec crate to obtain an offline docker-compatible short-name normalization
+    pub fn normalized_selector(reference: &str) -> ProvisionResult<ImageSelector> {
+        // Check if a bare digest or ID is being passed like it was a shortname reference
+        if is_bare_digest_or_id(reference) {
+            return Err(ProvisionError::Store(Error::InvalidSelector {
+                value: reference.to_owned(),
+                reason: "bare digests and image IDs are unsupported; qualify with a repository name",
+            }));
+        }
+
+        let normalized =
+            reference
+                .parse::<Reference>()
+                .map_err(|source| ProvisionError::InvalidReference {
+                    reference: reference.to_owned(),
+                    source,
+                })?;
+        ImageSelector::new(normalized.to_string()).map_err(Into::into)
+    }
 }
 
-/// Use the oci-spec crate to obtain an offline docker-compatible short-name normalization
-fn normalized_selector(reference: &str) -> ProvisionResult<ImageSelector> {
-    let normalized =
-        reference
-            .parse::<Reference>()
-            .map_err(|source| ProvisionError::InvalidReference {
-                reference: reference.to_owned(),
-                source,
-            })?;
-    ImageSelector::new(normalized.to_string()).map_err(Into::into)
+fn is_bare_digest_or_id(value: &str) -> bool {
+    let hex = value.strip_prefix("sha256:").unwrap_or(value);
+    hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -639,7 +652,7 @@ fn provision_lock_path(store_root: &Path) -> ProvisionResult<PathBuf> {
 
 #[cfg(test)]
 mod normalization_tests {
-    use super::{ParseError, ProvisionError, normalized_selector};
+    use super::{Error, ImageService, ParseError, ProvisionError};
 
     #[test]
     fn image_service_applies_docker_compatible_reference_defaults() {
@@ -671,14 +684,31 @@ mod normalization_tests {
         ];
 
         for (input, expected) in cases {
-            assert_eq!(normalized_selector(input).unwrap().as_str(), expected);
+            assert_eq!(
+                ImageService::normalized_selector(input).unwrap().as_str(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn normalized_selector_rejects_bare_image_ids_and_digests() {
+        let image_id = "a".repeat(64);
+        let digest = format!("sha256:{image_id}");
+        for input in [&image_id, &digest] {
+            let error = ImageService::normalized_selector(input).unwrap_err();
+            assert!(
+                matches!(&error, ProvisionError::Store(Error::InvalidSelector { value, .. })
+                    if value == input),
+                "unexpected error for {input:?}: {error:?}",
+            );
         }
     }
 
     #[test]
     fn malformed_reference_returns_the_typed_parse_error() {
         let input = "alpine:";
-        let error = normalized_selector(input).unwrap_err();
+        let error = ImageService::normalized_selector(input).unwrap_err();
         assert!(
             matches!(&error, ProvisionError::InvalidReference {
                 reference,
