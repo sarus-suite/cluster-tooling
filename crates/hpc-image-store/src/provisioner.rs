@@ -162,8 +162,8 @@ impl<'a> ImageService<'a> {
         if from_store.is_none() && to_store.is_none() {
             return Err(ProvisionError::MissingCopyEndpoint);
         }
-        let source = normalized_selector(source)?;
-        let destination = destination.map(normalized_selector).transpose()?;
+        let normalized_source = normalized_selector(source)?;
+        let normalized_destination = destination.map(normalized_selector).transpose()?;
 
         let source_store = from_store
             .map(StoreConfig::new)
@@ -172,10 +172,9 @@ impl<'a> ImageService<'a> {
         let source_store_ref = source_store.as_ref().unwrap_or(&self.store);
 
         let destination_store = to_store.map(StoreConfig::new).transpose()?.map(Store::new);
-        let (destination_store_ref, lock_path) = match &destination_store {
-            Some(store) => (store, provision_lock_path(store.config().root())?),
-            None => (&self.store, self.lock_path.clone()),
-        };
+        let destination_store_ref = destination_store.as_ref().unwrap_or(&self.store);
+
+        let lock_path = provision_lock_path(destination_store_ref.config().root())?;
         let _mutation_lock = ProvisionLock::acquire(&lock_path)?;
 
         let context = CopyContext {
@@ -184,8 +183,8 @@ impl<'a> ImageService<'a> {
         destination_store_ref
             .copy_from(
                 source_store_ref,
-                &source,
-                destination.as_ref(),
+                &normalized_source,
+                normalized_destination.as_ref(),
                 &context,
                 options,
             )
