@@ -1,9 +1,8 @@
 # HPC image store
 
-A first proof of concept for persistent, user-owned, filesystem-based,
-OCI container image storage on Linux.
+Persistent, user-owned, filesystem-based OCI container image storage on Linux.
 The workspace-private crate provides a synchronous Rust library and the
-`hpc-image-store` development CLI.
+`hpc-image-store` low-level CLI for debugging and direct interaction.
 
 Import images from local Podman containers-storage, pull one OCI image manifest
 directly from a registry, and export stored images back to containers-storage.
@@ -54,7 +53,7 @@ Cleanup failures are errors recovered during later operation preparation. A
 removed name can already be absent when damage elsewhere blocks cleanup and
 prevents ordinary store access. See the user guide's
 [recovery guidance](docs/user-guide.md#recovery-failures-and-manual-resolution);
-PoC v2 provides no repair command or recovery bypass.
+the store provides no repair command or recovery bypass.
 
 ## Documentation
 
@@ -62,12 +61,10 @@ PoC v2 provides no repair command or recovery bypass.
 - [User guide](docs/user-guide.md): CLI workflows, selection, output, and troubleshooting.
 - [Rust library guide](docs/library-guide.md): API usage, reports, errors, and compiled examples.
 - [Administration](docs/administration.md): installation, storage preparation, and maintenance.
-- [Development and PoC handoff](docs/development.md): source orientation, tests, and current validation results.
-- [Deferred validation](docs/deferred-validation.md): qualification still needed beyond this first pass.
-- [PoC v2 implementation plan](docs/pocv2-implementation-plan.md): staged next-milestone work; current status: Stage 7.
-- [Deferred PoC v3 assessment](docs/pocv3-reference-resolution-assessment.md): reference resolution, inherited Skopeo behavior, and future Sarus integration; outside PoC v2.
+- [Validation](docs/validation.md) covers checks, test harnesses, and qualification limits.
+- [Archive](docs/archive/) contains historical design, plans, and validation records.
 
-The PoC stores one platform-specific OCI manifest per ref. A registry tag may
+The store retains one platform-specific OCI manifest per ref. A registry tag may
 select it through an index, but complete-index acquisition, multi-platform stored
 images, and index export remain unsupported. Structural checks do not hash blobs
 or certify that an image will run. Lustre/VAST cross-node behavior and crash

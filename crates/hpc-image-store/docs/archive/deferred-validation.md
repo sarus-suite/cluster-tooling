@@ -1,12 +1,14 @@
 # Deferred validation and qualification
 
+> Historical record. See [current validation](../validation.md) for maintained checks and results.
+
 The first PoC closes with existing crate checks, one local lifecycle scenario,
 and documentation consolidation. This is a first pass, not exhaustive validation
 or production acceptance. The topics below retain the intent of broader
 qualification without providing external acceptance procedures or prescribing
 the next implementation phase. Current evidence belongs in the
-[development guide](development.md); required behavior belongs in the
-[architecture](architecture.md).
+[development guide](pocv2-development.md); required behavior belongs in the
+[architecture](../architecture.md).
 
 | Follow-up topic | Evidence it would add |
 | --- | --- |

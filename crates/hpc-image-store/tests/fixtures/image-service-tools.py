@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Controlled transfer tools for sarusctl tests; no network or real storage."""
+"""Controlled image-service tools for tests; no network or real storage."""
 import hashlib
 import json
 import os
@@ -65,7 +65,19 @@ def fail(stage):
         sys.exit(19)
 
 
-reference = os.getenv("EXPECTED_REFERENCE", "registry.example/image@" + (directory / "root").read_text())
+expected_reference_path = directory / "expected-reference"
+reference = os.getenv(
+    "EXPECTED_REFERENCE",
+    expected_reference_path.read_text()
+    if expected_reference_path.exists()
+    else "registry.example/image@" + (directory / "root").read_text(),
+)
+podman_source_path = directory / "podman-source"
+podman_source = os.getenv(
+    "PODMAN_SOURCE",
+    podman_source_path.read_text() if podman_source_path.exists() else "registry.example/image:release",
+)
+podman_id = "b" * 64
 if tool == "hook":
     fail("hook")
     store = pathlib.Path(arguments[0])
@@ -94,7 +106,7 @@ elif tool == "skopeo":
                 "graphroot": graphroot, "runroot": runroot,
             }))
             layer = pathlib.Path(graphroot) / "overlay" / "layer" / "diff"
-            layer.mkdir(parents=True)
+            layer.mkdir(parents=True, exist_ok=True)
             (layer / "file").write_text("exported layer")
             layer.chmod(0o555)
             fail("export")
@@ -106,8 +118,8 @@ elif tool == "skopeo":
         else:
             if importing:
                 fail("import")
-                expected = os.getenv("PODMAN_SOURCE", "b" * 64)
-                assert arguments[-2] == "containers-storage:" + expected
+                selected_source = podman_source if "@" in podman_source else podman_id
+                assert arguments[-2] == "containers-storage:" + selected_source
             else:
                 fail("pull")
                 assert arguments[-2] == "docker://" + reference
@@ -160,8 +172,8 @@ elif tool == "podman":
     elif "container" in arguments:
         assert "exists" in arguments or "cleanup" in arguments
     elif "inspect" in arguments:
-        assert arguments == ["image", "inspect", "--format", "{{.Id}}", "--", os.getenv("PODMAN_SOURCE", "registry.example/image:release")]
-        print("b" * 64)
+        assert arguments == ["image", "inspect", "--format", "{{.Id}}", "--", podman_source]
+        print(podman_id)
     elif "info" in arguments:
         fail("graphroot")
         print(directory / "graphroot")
