@@ -1,17 +1,26 @@
+mod yaml_images;
+
 use clap::ValueEnum;
-use raster::{self, EDF, ExecutedCommand, config::Config, hook_run};
+use hpc_image_store::{
+    CopyOptions, CopyReport, Error as ImageStoreError, ImageSelector, ImageService, ListReport,
+    ProvisionError, RemoveReport, format_list_podman,
+};
+use raster::{self, EDF, config::Config};
+use saphyr::{ScalarOwned, YamlOwned};
 use sarus_suite_podman_driver::{self as pmd, ContainerCtx, PodmanCtx};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::str;
+use std::process::Output;
 use std::time::{Duration, Instant};
 use tracing::instrument;
 use uuid::Uuid;
+use yaml_images::ParsedManifest;
 
 // TODO review pub status in this file, restrict pub only to entities needed in main.rs and tests
 
@@ -19,6 +28,7 @@ use uuid::Uuid;
 pub struct ExecOptions {
     pub verbose: bool,
     pub parallax_imagestore: Option<String>,
+    pub hpc_imagestore: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -56,15 +66,21 @@ pub enum CommandSpec {
         filepath: String,
         output: FormatOutput,
     },
-    Images,
-    Pull {
-        image: String,
+    Images {
+        digests: bool,
     },
-    Migrate {
+    Pull {
         image: String,
     },
     Rmi {
         image: String,
+    },
+    ImageCopy {
+        source: String,
+        destination: Option<String>,
+        from_store: Option<PathBuf>,
+        to_store: Option<PathBuf>,
+        replace: bool,
     },
     Run {
         filepath: String,
@@ -154,30 +170,6 @@ pub trait RasterOps {
 }
 
 pub trait ContainerRuntime {
-    fn default_graphroot(&self, ctx: &PodmanCtx) -> Result<PathBuf, AppError>;
-    fn images(&self, ctx: &PodmanCtx) -> Result<(), AppError>;
-    fn pull(&self, image: &str, ctx: &PodmanCtx, verbose: bool) -> Result<(), AppError>;
-    fn image_exists(&self, image: &str, ctx: &PodmanCtx) -> Result<bool, AppError>;
-    fn parallax_exist(
-        &self,
-        parallax_path: &Path,
-        ctx: &PodmanCtx,
-        image: &str,
-    ) -> Result<bool, AppError>;
-    fn parallax_migrate(
-        &self,
-        parallax_path: &Path,
-        ctx: &PodmanCtx,
-        image: &str,
-        verbose: bool,
-    ) -> Result<(), AppError>;
-    fn parallax_rmi(
-        &self,
-        parallax_path: &Path,
-        ctx: &PodmanCtx,
-        image: &str,
-        verbose: bool,
-    ) -> Result<(), AppError>;
     fn run_from_edf(
         &self,
         edf: &EDF,
@@ -194,6 +186,182 @@ pub trait ContainerRuntime {
     fn kube_play(&self, filepath: &str, run_ctx: &PodmanCtx) -> Result<(), AppError>;
     fn kube_down(&self, filepath: &str, force: bool, run_ctx: &PodmanCtx) -> Result<(), AppError>;
     fn cleanup_container(&self, container_name: &str, run_ctx: &PodmanCtx) -> Result<(), AppError>;
+    fn podman_unshare(&self, args: &[&OsStr], ctx: &PodmanCtx) -> Result<Output, AppError>;
+}
+
+pub trait ImageServiceOps {
+    fn ensure_image(
+        &self,
+        config: &Config,
+        image: &str,
+        temporary_directory: &Path,
+        verbose: bool,
+    ) -> Result<ImageSelector, AppError>;
+    fn pull_image(
+        &self,
+        config: &Config,
+        image: &str,
+        temporary_directory: &Path,
+        verbose: bool,
+    ) -> Result<ImageSelector, AppError>;
+    fn import_image(
+        &self,
+        config: &Config,
+        image: &str,
+        temporary_directory: &Path,
+        verbose: bool,
+    ) -> Result<ImageSelector, AppError>;
+    fn list_images(&self, config: &Config) -> Result<ListReport, AppError>;
+    fn remove_image(&self, config: &Config, image: &str) -> Result<RemoveReport, AppError>;
+    fn copy_image(
+        &self,
+        config: &Config,
+        source: &str,
+        destination: Option<&str>,
+        from_store: &Path,
+        to_store: &Path,
+        options: &CopyOptions,
+    ) -> Result<CopyReport, AppError>;
+}
+
+pub struct RealImageServiceOps;
+
+impl ImageServiceOps for RealImageServiceOps {
+    fn ensure_image(
+        &self,
+        config: &Config,
+        image: &str,
+        temporary_directory: &Path,
+        verbose: bool,
+    ) -> Result<ImageSelector, AppError> {
+        ImageService::new(config)
+            .map(|service| service.with_streaming_output(verbose))
+            .and_then(|service| service.ensure_image(image, temporary_directory))
+            .map_err(|error| image_provision_error(image, error))
+    }
+
+    fn pull_image(
+        &self,
+        config: &Config,
+        image: &str,
+        temporary_directory: &Path,
+        verbose: bool,
+    ) -> Result<ImageSelector, AppError> {
+        ImageService::new(config)
+            .map(|service| service.with_streaming_output(verbose))
+            .and_then(|service| service.pull_image(image, temporary_directory))
+            .map_err(|error| image_provision_error(image, error))
+    }
+
+    fn import_image(
+        &self,
+        config: &Config,
+        image: &str,
+        temporary_directory: &Path,
+        verbose: bool,
+    ) -> Result<ImageSelector, AppError> {
+        ImageService::new(config)
+            .map(|service| service.with_streaming_output(verbose))
+            .and_then(|service| service.import_image(image, temporary_directory))
+            .map_err(|error| image_provision_error(image, error))
+    }
+
+    fn list_images(&self, config: &Config) -> Result<ListReport, AppError> {
+        ImageService::new(config)
+            .and_then(|service| service.list_images())
+            .map_err(|error| AppError::Runtime(error.to_string()))
+    }
+
+    fn remove_image(&self, config: &Config, image: &str) -> Result<RemoveReport, AppError> {
+        ImageService::new(config)
+            .and_then(|service| service.remove_image(image))
+            .map_err(|error| match error {
+                error @ ProvisionError::Store(ImageStoreError::InvalidRef { .. }) => {
+                    AppError::UnsupportedInput(format!(
+                        "Invalid image argument '{image}' for rmi: {error}"
+                    ))
+                }
+                error => AppError::Runtime(format!("Failed to remove image {image}: {error}")),
+            })
+    }
+
+    fn copy_image(
+        &self,
+        config: &Config,
+        source: &str,
+        destination: Option<&str>,
+        from_store: &Path,
+        to_store: &Path,
+        options: &CopyOptions,
+    ) -> Result<CopyReport, AppError> {
+        ImageService::new(config)
+            .and_then(|service| {
+                service.copy_image(
+                    source,
+                    destination,
+                    Some(from_store),
+                    Some(to_store),
+                    options,
+                )
+            })
+            .map_err(|error| image_copy_error(source, destination, from_store, to_store, error))
+    }
+}
+
+fn image_provision_error(image: &str, error: ProvisionError) -> AppError {
+    match error {
+        error @ ProvisionError::InvalidReference { .. } => {
+            AppError::UnsupportedInput(error.to_string())
+        }
+        // Intercepting 'InvalidDigest' is useful because hpc-image-store
+        // requires lowercase sha256, but the OCI parser used by ImageService
+        // for shortname normalization accepts more formats (e.g. sha512 with capital letters).
+        // Such digests do not trigger a ProvisionError, but will fail inside hpc-image-store.
+        error @ ProvisionError::Store(
+            ImageStoreError::InvalidSelector { .. } | ImageStoreError::InvalidDigest(_),
+        ) => AppError::UnsupportedInput(format!(
+            "Error constructing selector for image {image}: {error}"
+        )),
+        error => AppError::Runtime(error.to_string()),
+    }
+}
+
+fn image_copy_error(
+    source: &str,
+    destination: Option<&str>,
+    from_store: &Path,
+    to_store: &Path,
+    error: ProvisionError,
+) -> AppError {
+    let name = destination.unwrap_or("<source-derived name>");
+    let message = format!(
+        "Failed to copy image {source:?} from {} to {} as {name:?}: {error}",
+        from_store.display(),
+        to_store.display(),
+    );
+    match error {
+        ProvisionError::InvalidReference { .. }
+        | ProvisionError::Store(
+            ImageStoreError::InvalidSelector { .. }
+            | ImageStoreError::InvalidDigest(_)
+            | ImageStoreError::InvalidRef { .. }
+            | ImageStoreError::InvalidCopyDestination { .. },
+        ) => AppError::UnsupportedInput(message),
+        _ => AppError::Runtime(message),
+    }
+}
+
+#[cfg(test)]
+fn hpc_operation_error<T: fmt::Display + ?Sized>(
+    operation: &str,
+    path: &Path,
+    image: &T,
+    error: impl fmt::Display,
+) -> AppError {
+    AppError::Runtime(format!(
+        "HPC store {operation} failed for {image} in {}: {error}",
+        path.display()
+    ))
 }
 
 // TODO: implement fmt::Debug or [derive(Debug)] annotation
@@ -201,6 +369,7 @@ pub struct AppDeps<'a> {
     pub raster: &'a dyn RasterOps,
     pub runtime: &'a dyn ContainerRuntime,
     pub user: &'a dyn UserContext,
+    pub image_service: &'a dyn ImageServiceOps,
 }
 
 pub struct RealRasterOps;
@@ -237,90 +406,6 @@ impl RasterOps for RealRasterOps {
 pub struct RealContainerRuntime;
 
 impl ContainerRuntime for RealContainerRuntime {
-    fn default_graphroot(&self, ctx: &PodmanCtx) -> Result<PathBuf, AppError> {
-        //TODO Revise with logging: println!("Resolving default Podman graphroot...");
-        let output = pmd::info(Some("{{.Store.GraphRoot}}"), Some(ctx))
-            .map_err(|e| AppError::PodmanInfo(e.to_string()))?;
-        let graphroot = str::from_utf8(&output.stdout)
-            .map_err(|e| AppError::PodmanInfo(e.to_string()))?
-            .trim();
-        Ok(PathBuf::from(graphroot))
-    }
-
-    #[instrument(level = "debug")]
-    fn images(&self, ctx: &PodmanCtx) -> Result<(), AppError> {
-        let _ = pmd::images(Some(ctx));
-        Ok(())
-    }
-
-    #[instrument(level = "debug")]
-    fn pull(&self, image: &str, ctx: &PodmanCtx, verbose: bool) -> Result<(), AppError> {
-        if verbose {
-            pmd::pull_streaming(image, Some(ctx))
-                .map_err(|_| AppError::Runtime(format!("Failed to pull image {image}")))
-        } else {
-            pmd::pull(image, Some(ctx))
-                .map_err(|e| AppError::Runtime(format!("Failed to pull image {image}: {e}")))
-        }
-    }
-
-    #[instrument(level = "debug")]
-    fn image_exists(&self, image: &str, ctx: &PodmanCtx) -> Result<bool, AppError> {
-        //TODO revise with logging:println!("Checking if image {image} exists in Podman...");
-        pmd::image_exists(image, Some(ctx)).map_err(|e| AppError::Runtime(e.to_string()))
-    }
-
-    #[instrument(level = "debug")]
-    fn parallax_exist(
-        &self,
-        parallax_path: &Path,
-        ctx: &PodmanCtx,
-        image: &str,
-    ) -> Result<bool, AppError> {
-        pmd::parallax_exist(&parallax_path.to_path_buf(), ctx, image)
-            .map_err(|e| AppError::Runtime(e.to_string()))
-    }
-
-    #[instrument(level = "debug")]
-    fn parallax_migrate(
-        &self,
-        parallax_path: &Path,
-        ctx: &PodmanCtx,
-        image: &str,
-        verbose: bool,
-    ) -> Result<(), AppError> {
-        if verbose {
-            pmd::parallax_migrate_streaming(&parallax_path.to_path_buf(), ctx, image)
-                .map_err(|_| AppError::Runtime(format!("Failed to migrate image {image}")))
-        } else {
-            pmd::parallax_migrate(&parallax_path.to_path_buf(), ctx, image)
-                .map_err(|e| AppError::Runtime(format!("Failed to migrate image {image}: {e}")))
-        }
-    }
-
-    #[instrument(level = "debug")]
-    fn parallax_rmi(
-        &self,
-        parallax_path: &Path,
-        ctx: &PodmanCtx,
-        image: &str,
-        verbose: bool,
-    ) -> Result<(), AppError> {
-        if verbose {
-            pmd::parallax_rmi_streaming(&parallax_path.to_path_buf(), ctx, image).map_err(|_| {
-                AppError::Runtime(format!(
-                    "Failed to remove image {image} from Parallax imagestore"
-                ))
-            })
-        } else {
-            pmd::parallax_rmi(&parallax_path.to_path_buf(), ctx, image).map_err(|e| {
-                AppError::Runtime(format!(
-                    "Failed to remove image {image} from Parallax imagestore: {e}"
-                ))
-            })
-        }
-    }
-
     #[instrument(level = "debug")]
     fn run_from_edf(
         &self,
@@ -374,6 +459,10 @@ impl ContainerRuntime for RealContainerRuntime {
         pmd::container_cleanup(container_name, Some(run_ctx))
             .map_err(|e| AppError::Runtime(e.to_string()))
     }
+
+    fn podman_unshare(&self, args: &[&OsStr], ctx: &PodmanCtx) -> Result<Output, AppError> {
+        pmd::podman_unshare(args, Some(ctx)).map_err(|error| AppError::Runtime(error.to_string()))
+    }
 }
 
 pub struct RealUserContext;
@@ -387,49 +476,13 @@ impl UserContext for RealUserContext {
     }
 }
 
-/// Context for pulling images with Podman, essentially equivalent to native Podman configuration
-fn build_pull_ctx(config: &Config) -> PodmanCtx {
+/// Context equivalent to native Podman configuration
+fn build_native_ctx(config: &Config) -> PodmanCtx {
     PodmanCtx {
         podman_path: PathBuf::from(&config.podman_path),
         conmon_path: Some(PathBuf::from(&config.conmon_path)),
         module: None,
         graphroot: None,
-        runroot: None,
-        parallax_mount_program: None,
-        ro_store: None,
-        mksquashfs_path: None,
-        podman_env: None,
-    }
-}
-
-/// Seed context for Parallax image-related operations (e.g. ls, migrate, rmi).
-/// Intended to have default graphroot and Parallax imagestore as read-only additionalimagestore.
-/// Functions using this should complete the context by resolving the default graphroot at runtime and setting it explicitly,
-/// because Parallax requires the graphroot to be passed as a CLI argument.
-pub fn build_parallax_seed_ctx(config: &Config) -> PodmanCtx {
-    PodmanCtx {
-        podman_path: PathBuf::from(&config.podman_path),
-        conmon_path: Some(PathBuf::from(&config.conmon_path)),
-        module: None,
-        graphroot: None,
-        runroot: None,
-        parallax_mount_program: None,
-        ro_store: Some(PathBuf::from(&config.parallax_imagestore)),
-        mksquashfs_path: Some(PathBuf::from(&config.mksquashfs_path)),
-        podman_env: None,
-    }
-}
-
-/// Context which uses the Parallax imagestore (normally a read-only additionalimagestore location) as graphroot.
-/// This should be used only for read actions, since the Parallax store is not intended to be manipulated directly by Podman.
-/// This context is mostly useful to check if an image exists in the Parallax store (and therefore if it needs pulling or not)
-/// without using the run_ctx, which would trigger creation of custom Podman rootdirs and require cleanup in case of errors before run.
-pub fn build_readonly_ctx(config: &Config) -> PodmanCtx {
-    PodmanCtx {
-        podman_path: PathBuf::from(&config.podman_path),
-        conmon_path: Some(PathBuf::from(&config.conmon_path)),
-        module: None,
-        graphroot: Some(PathBuf::from(&config.parallax_imagestore)),
         runroot: None,
         parallax_mount_program: None,
         ro_store: None,
@@ -443,9 +496,8 @@ pub fn build_readonly_ctx(config: &Config) -> PodmanCtx {
 pub fn build_run_ctx(
     config: &Config,
     user: &CurrentUser,
-    run_id: &Uuid,
-) -> Result<(PodmanCtx, PathBuf), AppError> {
-    let roots_base = create_runtime_instance(user.uid, run_id)?;
+) -> Result<(PodmanCtx, PathBuf, Uuid), AppError> {
+    let (roots_base, run_id) = create_runtime_instance(user.uid)?;
 
     let ctx = PodmanCtx {
         podman_path: PathBuf::from(&config.podman_path),
@@ -466,10 +518,11 @@ pub fn build_run_ctx(
     )
     .with_env("PARALLAX_MP_LOGFILE", config.parallax_mp_logfile.clone());
 
-    Ok((ctx, roots_base))
+    Ok((ctx, roots_base, run_id))
 }
 
-fn create_runtime_instance(uid: u32, run_id: &Uuid) -> Result<PathBuf, AppError> {
+fn create_runtime_instance(uid: u32) -> Result<(PathBuf, Uuid), AppError> {
+    let run_id = Uuid::new_v4();
     let instance_name = format!("sarusctl-{}-{}", uid, &run_id.simple().to_string()[..12]);
 
     let mut bases = Vec::new();
@@ -491,7 +544,7 @@ fn create_runtime_instance(uid: u32, run_id: &Uuid) -> Result<PathBuf, AppError>
 
         let instance = base.join(&instance_name);
         match fs::DirBuilder::new().mode(0o700).create(&instance) {
-            Ok(()) => return Ok(instance),
+            Ok(()) => return Ok((instance, run_id)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(AppError::Runtime(format!(
                     "Runtime instance directory already exists: {}",
@@ -527,7 +580,86 @@ fn create_private_directory(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
-fn cleanup_podman_rootdirs(roots_base: &Path) -> Option<String> {
+fn remove_podman_storage(
+    roots_base: &Path,
+    ctx: &PodmanCtx,
+    runtime: &dyn ContainerRuntime,
+) -> Result<(), AppError> {
+    let graphroot = roots_base.join("graphroot");
+    let runroot = roots_base.join("runroot");
+    if !roots_base.is_absolute()
+        || roots_base.parent().is_none()
+        || roots_base
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        || ctx.graphroot.as_deref() != Some(graphroot.as_path())
+        || ctx.runroot.as_deref() != Some(runroot.as_path())
+    {
+        return Err(AppError::Runtime(
+            "expected an absolute instance directory with matching graphroot and runroot children"
+                .into(),
+        ));
+    }
+    let mut storage_exists = false;
+    for path in [&graphroot, &runroot] {
+        match fs::symlink_metadata(path) {
+            Ok(_) => storage_exists = true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(AppError::Io(format!(
+                    "Cannot inspect {}: {error}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if !storage_exists {
+        return Ok(());
+    }
+
+    // Recursive chmod ignores symlinks inside the tree. Reject symlinks at
+    // the command-line paths too. Podman may bind-mount the overlay directory
+    // when initializing unshare; release that private mount before deletion.
+    const DELETE_STORAGE: &str = r#"
+for path in "$1" "$2" "$3" "$2/overlay"; do
+    [ ! -L "$path" ] || exit 1
+done
+if mountpoint -q -- "$2/overlay"; then
+    umount -R -- "$2/overlay" || exit 1
+fi
+for path in "$2" "$3"; do
+    if [ -e "$path" ]; then
+        chmod -R u+rwX -- "$path" && rm -rf -- "$path" || exit 1
+    fi
+done
+"#;
+    runtime.podman_unshare(
+        &[
+            OsStr::new("/bin/sh"),
+            OsStr::new("-c"),
+            OsStr::new(DELETE_STORAGE),
+            OsStr::new("sarusctl-cleanup"),
+            roots_base.as_os_str(),
+            graphroot.as_os_str(),
+            runroot.as_os_str(),
+        ],
+        ctx,
+    )?;
+    Ok(())
+}
+
+fn cleanup_podman_rootdirs(
+    roots_base: &Path,
+    ctx: &PodmanCtx,
+    runtime: &dyn ContainerRuntime,
+) -> Option<String> {
+    if let Err(error) = remove_podman_storage(roots_base, ctx, runtime) {
+        return Some(format!(
+            "Warning: failed to clean disposable Podman store {}: {error}",
+            roots_base.display()
+        ));
+    }
+
     const CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(100);
     const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -540,7 +672,7 @@ fn cleanup_podman_rootdirs(roots_base: &Path) -> Option<String> {
     // To handle this, we attempt to remove the rootdirs and then check for their existence in a loop with a timeout,
     // instead of assuming that a single remove_dir_all will be sufficient.
     loop {
-        match fs::remove_dir_all(&roots_base) {
+        match fs::remove_dir_all(roots_base) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
             Err(err) => last_remove_error = err.to_string(),
@@ -554,7 +686,7 @@ fn cleanup_podman_rootdirs(roots_base: &Path) -> Option<String> {
 
         let elapsed = start.elapsed();
         if elapsed >= CLEANUP_TIMEOUT {
-            let details = describe_dir_entries(&roots_base);
+            let details = describe_dir_entries(roots_base);
             return Some(if last_remove_error.is_empty() {
                 format!(
                     "Warning: Podman rootdirs {} still exist after {} ms of cleanup retries; {details}",
@@ -590,20 +722,16 @@ fn describe_dir_entries(path: &Path) -> String {
     }
 }
 
-pub fn extract_images_from_yaml_value(
-    manifest: &yaml_serde::Value,
-) -> Result<Vec<String>, AppError> {
+pub fn extract_images_from_yaml_value(manifest: &YamlOwned) -> Result<Vec<String>, AppError> {
     let mut images = BTreeSet::new();
     collect_yaml_images(manifest, &mut images);
     Ok(images.into_iter().collect())
 }
 
-pub fn extract_join_container_from_yaml_value(
-    manifest: &yaml_serde::Value,
-) -> Result<String, AppError> {
+pub fn extract_join_container_from_yaml_value(manifest: &YamlOwned) -> Result<String, AppError> {
     let containers = yaml_mapping_get(manifest, "spec")
         .and_then(|spec| yaml_mapping_get(spec, "containers"))
-        .and_then(yaml_serde::Value::as_sequence)
+        .and_then(|value| yaml_untag(value).as_sequence())
         .ok_or_else(|| AppError::Yaml(String::from("YAML manifest must define spec.containers")))?;
 
     let mut all_names = Vec::new();
@@ -611,7 +739,7 @@ pub fn extract_join_container_from_yaml_value(
 
     for container in containers {
         let name = yaml_mapping_get(container, "name")
-            .and_then(yaml_serde::Value::as_str)
+            .and_then(|value| yaml_untag(value).as_str())
             .ok_or_else(|| {
                 AppError::Yaml(String::from(
                     "Each container in spec.containers must define a string name",
@@ -621,7 +749,7 @@ pub fn extract_join_container_from_yaml_value(
 
         let join_label = yaml_mapping_get(container, "labels")
             .and_then(|labels| yaml_mapping_get(labels, "run.sarus.join"))
-            .and_then(yaml_serde::Value::as_str);
+            .and_then(|value| yaml_untag(value).as_str());
 
         if join_label == Some("true") {
             join_names.push(name.clone());
@@ -647,10 +775,10 @@ pub fn extract_join_container_from_yaml_value(
     }
 }
 
-pub fn extract_pod_name_from_yaml_value(manifest: &yaml_serde::Value) -> Result<String, AppError> {
+pub fn extract_pod_name_from_yaml_value(manifest: &YamlOwned) -> Result<String, AppError> {
     yaml_mapping_get(manifest, "metadata")
         .and_then(|metadata| yaml_mapping_get(metadata, "name"))
-        .and_then(yaml_serde::Value::as_str)
+        .and_then(|value| yaml_untag(value).as_str())
         .map(String::from)
         .ok_or_else(|| {
             AppError::Yaml(String::from(
@@ -659,45 +787,40 @@ pub fn extract_pod_name_from_yaml_value(manifest: &yaml_serde::Value) -> Result<
         })
 }
 
-pub fn get_join_container_from_yaml_manifest(
-    manifest: &yaml_serde::Value,
-) -> Result<String, AppError> {
+pub fn get_join_container_from_yaml_manifest(manifest: &YamlOwned) -> Result<String, AppError> {
     let container_name = extract_join_container_from_yaml_value(manifest)?;
     let pod_name = extract_pod_name_from_yaml_value(manifest)?;
     Ok(format!("{pod_name}-{container_name}"))
 }
 
-fn parse_yaml_value_from_file(filepath: &Path) -> Result<yaml_serde::Value, AppError> {
-    let contents = fs::read_to_string(filepath)
-        .map_err(|e| AppError::Io(format!("failed to read {}: {e}", filepath.display())))?;
-    parse_yaml_value_from_str(&contents)
-}
-
-fn parse_yaml_value_from_str(contents: &str) -> Result<yaml_serde::Value, AppError> {
-    yaml_serde::from_str::<yaml_serde::Value>(contents).map_err(|e| AppError::Yaml(e.to_string()))
-}
-
-fn yaml_mapping_get<'a>(value: &'a yaml_serde::Value, key: &str) -> Option<&'a yaml_serde::Value> {
+fn yaml_untag(mut value: &YamlOwned) -> &YamlOwned {
+    while let YamlOwned::Tagged(_, inner) = value {
+        value = inner;
+    }
     value
+}
+
+fn yaml_mapping_get<'a>(value: &'a YamlOwned, key: &str) -> Option<&'a YamlOwned> {
+    yaml_untag(value)
         .as_mapping()?
-        .get(yaml_serde::Value::String(String::from(key)))
+        .get(&YamlOwned::Value(ScalarOwned::String(key.into())))
 }
 
 /// Recursively traverse the YAML structure to find all values of "image" keys that are strings, and collect them into the provided set.
-fn collect_yaml_images(value: &yaml_serde::Value, images: &mut BTreeSet<String>) {
+fn collect_yaml_images(value: &YamlOwned, images: &mut BTreeSet<String>) {
     match value {
-        yaml_serde::Value::Mapping(mapping) => {
+        YamlOwned::Mapping(mapping) => {
             for (key, value) in mapping {
-                if matches!(key, yaml_serde::Value::String(s) if s == "image")
-                    && matches!(value, yaml_serde::Value::String(_))
-                    && let yaml_serde::Value::String(image) = value
+                if matches!(key, YamlOwned::Value(ScalarOwned::String(s)) if s == "image")
+                    && matches!(value, YamlOwned::Value(ScalarOwned::String(_)))
+                    && let YamlOwned::Value(ScalarOwned::String(image)) = value
                 {
                     images.insert(image.clone());
                 }
                 collect_yaml_images(value, images);
             }
         }
-        yaml_serde::Value::Sequence(sequence) => {
+        YamlOwned::Sequence(sequence) => {
             for value in sequence {
                 collect_yaml_images(value, images);
             }
@@ -719,23 +842,35 @@ pub fn execute_command_with_options(
     match command {
         CommandSpec::Validate { filepath, .. } => validate_command(&filepath, deps),
         CommandSpec::Render { filepath, .. } => render_command(&filepath, deps),
-        CommandSpec::Images => {
-            let config = load_config_with_options(deps.raster, &options)?;
-            images_command(&config, deps)
+        CommandSpec::Images { digests } => {
+            let config = load_config_with_overrides(deps.raster, &options, None)?;
+            images_command(&config, deps, digests)
         }
         CommandSpec::Pull { image } => {
-            let config = load_config_with_options(deps.raster, &options)?;
-            setup_imagestore(&config)?;
+            let config = load_config_with_overrides(deps.raster, &options, None)?;
             pull_command(&image, &config, deps, &options)
         }
-        CommandSpec::Migrate { image } => {
-            let config = load_config_with_options(deps.raster, &options)?;
-            setup_imagestore(&config)?;
-            migrate_command(&image, &config, deps, &options)
-        }
         CommandSpec::Rmi { image } => {
-            let config = load_config_with_options(deps.raster, &options)?;
-            rmi_command(&image, &config, deps, &options)
+            let config = load_config_with_overrides(deps.raster, &options, None)?;
+            rmi_command(&image, &config, deps)
+        }
+        CommandSpec::ImageCopy {
+            source,
+            destination,
+            from_store,
+            to_store,
+            replace,
+        } => {
+            let config = load_config_with_overrides(deps.raster, &options, None)?;
+            image_copy_command(
+                &config,
+                deps.image_service,
+                &source,
+                destination.as_deref(),
+                from_store.as_deref(),
+                to_store.as_deref(),
+                replace,
+            )
         }
         CommandSpec::Run {
             // Run is the only command that loads the config on its own to facilitate testing of invalid EDF files without needing a valid config present
@@ -746,15 +881,41 @@ pub fn execute_command_with_options(
 }
 
 #[instrument(level = "debug", skip(raster))]
-fn load_config_with_options(
+fn load_config_with_overrides(
     raster: &dyn RasterOps,
     options: &ExecOptions,
+    edf: Option<&EDF>,
 ) -> Result<Config, AppError> {
     let mut config = raster.load_config_xdg()?;
+    if let Some(edf) = edf {
+        raster::update_config_by_user(&mut config, edf)
+            .map_err(|e| AppError::ConfigLoad(e.to_string()))?;
+    }
+    apply_cli_store_overrides(&mut config, options)?;
+    Ok(config)
+}
+
+fn apply_cli_store_overrides(config: &mut Config, options: &ExecOptions) -> Result<(), AppError> {
     if let Some(parallax_imagestore) = &options.parallax_imagestore {
         config.parallax_imagestore = parallax_imagestore.clone();
     }
-    Ok(config)
+    if let Some(hpc_image_store) = &options.hpc_imagestore {
+        config.hpc_image_store = validate_store_path("--hpc-image-store", hpc_image_store)
+            .map_err(AppError::ConfigLoad)?
+            .to_owned();
+    }
+    Ok(())
+}
+
+fn validate_store_path<'a>(option: &str, path: &'a Path) -> Result<&'a str, String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("{option} value must not be empty"));
+    }
+    if path.is_relative() {
+        return Err(format!("{option} value must be an absolute path"));
+    }
+    path.to_str()
+        .ok_or_else(|| format!("{option} must be valid UTF-8"))
 }
 
 fn validate_command(filepath: &str, deps: &AppDeps<'_>) -> Result<AppOutput, AppError> {
@@ -773,21 +934,66 @@ fn render_command(filepath: &str, deps: &AppDeps<'_>) -> Result<AppOutput, AppEr
     })
 }
 
-fn images_command(config: &Config, deps: &AppDeps<'_>) -> Result<AppOutput, AppError> {
-    let seed_ctx = build_parallax_seed_ctx(config);
+fn append_listing_diagnostics(output: &mut AppOutput, source: &str, diagnostics: &str) {
+    for line in diagnostics.lines() {
+        output.stderr.push_str(&format!("{source}: {line}\n"));
+    }
+}
 
-    // Use the Parallax seed context to pre-populate the struct with Podman path and additionalimagestore,
-    // then add the default graphroot
-    let graphroot = deps.runtime.default_graphroot(&seed_ctx)?;
-    let ctx = PodmanCtx {
-        graphroot: Some(graphroot),
-        ..seed_ctx
-    };
+fn images_command(
+    config: &Config,
+    deps: &AppDeps<'_>,
+    digests: bool,
+) -> Result<AppOutput, AppError> {
+    // Print the contents of the HPC image store
+    let mut output = AppOutput::success("");
+    let report = deps.image_service.list_images(config);
+    match report {
+        Ok(report) => {
+            output
+                .stdout
+                .push_str(&format_list_podman(&report, digests));
+            for diagnostic in &report.diagnostics {
+                append_listing_diagnostics(
+                    &mut output,
+                    "HPC store",
+                    &format!("{:?}: {}", diagnostic.path, diagnostic.message),
+                );
+            }
+            if report.has_errors() {
+                output.return_code = 1;
+                if report.diagnostics.is_empty() {
+                    append_listing_diagnostics(
+                        &mut output,
+                        "HPC store",
+                        "Inventory is incomplete or contains damaged entries",
+                    );
+                }
+            }
+        }
+        Err(error) => {
+            output.return_code = 1;
+            append_listing_diagnostics(&mut output, "HPC store", &error.to_string());
+        }
+    }
 
-    setup_imagestore(config)?;
+    Ok(output)
+}
 
-    deps.runtime.images(&ctx)?;
-    Ok(AppOutput::success(""))
+#[derive(Debug, PartialEq, Eq)]
+enum PullSource {
+    Registry(ImageSelector),
+    Podman(ImageSelector),
+}
+
+impl PullSource {
+    fn parse(reference: &str) -> Result<Self, AppError> {
+        match reference.strip_prefix("podman:") {
+            Some(payload) => ImageService::normalized_selector(payload).map(Self::Podman),
+            None => ImageService::normalized_selector(reference).map(Self::Registry),
+        }
+        .map_err(|error| image_provision_error(reference, error))
+    }
 }
 
 fn pull_command(
@@ -796,70 +1002,107 @@ fn pull_command(
     deps: &AppDeps<'_>,
     options: &ExecOptions,
 ) -> Result<AppOutput, AppError> {
-    let ctx = build_pull_ctx(config);
-    print_progress_message(&format!("Pulling {image} with Podman..."));
-    deps.runtime.pull(image, &ctx, options.verbose)?;
-    if !deps.runtime.image_exists(image, &ctx)? {
-        return Err(AppError::Runtime(format!(
-            "Image {image} is still missing after pull"
-        )));
+    let source = PullSource::parse(image)?;
+    let user = deps.user.current_user()?;
+    let (roots_base, _) = create_runtime_instance(user.uid)?;
+    let podman_ctx = PodmanCtx {
+        graphroot: Some(roots_base.join("graphroot")),
+        runroot: Some(roots_base.join("runroot")),
+        ..build_native_ctx(config)
+    };
+    print_progress_message(&format!(
+        "Refreshing {image} and making it available to Parallax..."
+    ));
+    let result = match source {
+        PullSource::Registry(reference) => {
+            deps.image_service
+                .pull_image(config, reference.as_str(), &roots_base, options.verbose)
+        }
+        PullSource::Podman(reference) => deps.image_service.import_image(
+            config,
+            reference.as_str(),
+            &roots_base,
+            options.verbose,
+        ),
+    }
+    .map(|_| AppOutput::success(""));
+    let warning = cleanup_podman_rootdirs(&roots_base, &podman_ctx, deps.runtime);
+    match (result, warning) {
+        (Ok(mut output), Some(warning)) => {
+            append_warning(&mut output, warning);
+            Ok(output)
+        }
+        (Err(error), Some(warning)) => Err(combine_error_with_warning(error, warning)),
+        (result, None) => result,
+    }
+}
+
+fn rmi_command(image: &str, config: &Config, deps: &AppDeps<'_>) -> Result<AppOutput, AppError> {
+    let report = deps.image_service.remove_image(config, image)?;
+    Ok(AppOutput::success(format!(
+        "Removed image {}",
+        report.local_ref
+    )))
+}
+
+fn image_copy_command(
+    config: &Config,
+    image_service: &dyn ImageServiceOps,
+    source: &str,
+    destination: Option<&str>,
+    from_store: Option<&Path>,
+    to_store: Option<&Path>,
+    replace: bool,
+) -> Result<AppOutput, AppError> {
+    if from_store.is_none() && to_store.is_none() {
+        return Err(AppError::UnsupportedInput(
+            "Image copy requires --from-store or --to-store".into(),
+        ));
+    }
+    for (option, path) in [("--from-store", from_store), ("--to-store", to_store)] {
+        if let Some(path) = path {
+            validate_store_path(option, path).map_err(AppError::UnsupportedInput)?;
+        }
     }
 
-    let mut output = AppOutput::success("");
-    merge_output(&mut output, migrate_command(image, config, deps, options)?);
+    let default_store = Path::new(&config.hpc_image_store);
+    let from_store = from_store.unwrap_or(default_store);
+    let to_store = to_store.unwrap_or(default_store);
+    let report = image_service.copy_image(
+        config,
+        source,
+        destination,
+        from_store,
+        to_store,
+        &CopyOptions {
+            replace,
+            notes: None,
+        },
+    )?;
+
+    let mut output = AppOutput::success(format!(
+        "Copied image\n  From: {}\n  To:   {}\n  As:   {}\n  Digest: {}",
+        from_store.display(),
+        to_store.display(),
+        report.local_ref,
+        report.stored_root
+    ));
+    if let Some(digest) = report.ignored_destination_digest {
+        output.stderr = format!("Warning: supplied destination digest {digest} was ignored");
+    }
     Ok(output)
 }
 
-fn migrate_command(
+fn ensure_run_image(
     image: &str,
+    temporary_directory: &Path,
     config: &Config,
     deps: &AppDeps<'_>,
     options: &ExecOptions,
-) -> Result<AppOutput, AppError> {
-    let seed_ctx = build_parallax_seed_ctx(config);
-
-    // We need to find and explicitly state the graphroot because it needs to be passed to Parallax under the hood.
-    // Not necessary on Podman commands, because Podman resolves the graphroot location on its own.
-    let graphroot = deps.runtime.default_graphroot(&seed_ctx)?;
-    let ctx = PodmanCtx {
-        graphroot: Some(graphroot),
-        ..seed_ctx
-    };
-    let parallax_path = PathBuf::from(&config.parallax_path);
-
-    print_progress_message(&format!("Migrating {image} with Parallax..."));
-    deps.runtime
-        .parallax_migrate(&parallax_path, &ctx, image, options.verbose)?;
-    if !deps.runtime.parallax_exist(&parallax_path, &ctx, image)? {
-        return Err(AppError::Runtime(format!(
-            "Image {image} is still missing after migration"
-        )));
-    }
-
-    Ok(AppOutput::success(""))
-}
-
-fn rmi_command(
-    image: &str,
-    config: &Config,
-    deps: &AppDeps<'_>,
-    options: &ExecOptions,
-) -> Result<AppOutput, AppError> {
-    let seed_ctx = build_parallax_seed_ctx(config);
-
-    // We need to find and explicitly state the graphroot because it needs to be passed to Parallax under the hood.
-    // Not necessary on Podman commands, because Podman resolves the graphroot location on its own.
-    let graphroot = deps.runtime.default_graphroot(&seed_ctx)?;
-    let ctx = PodmanCtx {
-        graphroot: Some(graphroot),
-        ..seed_ctx
-    };
-    let parallax_path = PathBuf::from(&config.parallax_path);
-    setup_imagestore(config)?;
-
-    deps.runtime
-        .parallax_rmi(&parallax_path, &ctx, image, options.verbose)?;
-    Ok(AppOutput::success(""))
+) -> Result<ImageSelector, AppError> {
+    print_progress_message(&format!("Ensuring {image} is available to Parallax..."));
+    deps.image_service
+        .ensure_image(config, image, temporary_directory, options.verbose)
 }
 
 #[instrument(level = "debug", skip(deps))]
@@ -873,22 +1116,24 @@ fn run_command(
         Ok(edf) => {
             // Loading config in each branch is a small duplication,
             // but allows to integration test invalid EDF cases without needing a valid config present
-            let mut config = load_config_with_options(deps.raster, options)?;
-            raster::update_config_by_user(&mut config, edf.clone())
-                .map_err(|e| AppError::ConfigLoad(e.to_string()))?;
-            setup_imagestore(&config)?;
+            let config = load_config_with_overrides(deps.raster, options, Some(&edf))?;
             run_edf_command(&edf, container_cmd, &config, deps, options)
         }
-        Err(_) => {
-            let contents = fs::read_to_string(filepath)
-                .map_err(|e| AppError::Io(format!("failed to read {filepath}: {e}")))?;
-            yaml_serde::from_str::<yaml_serde::Value>(&contents).map_err(|_| {
-                AppError::UnsupportedInput(format!("{filepath} is not valid EDF nor YAML"))
-            })?;
+        Err(edf_error) => {
+            let manifest = fs::read_to_string(filepath)
+                .map_err(|e| AppError::Io(format!("failed to read {filepath}: {e}")))
+                .and_then(ParsedManifest::parse)
+                .map_err(|yaml_error| {
+                    let message = if filepath.ends_with(".yaml") || filepath.ends_with(".yml") {
+                        format!("Invalid YAML file '{filepath}': {yaml_error}")
+                    } else {
+                        format!("Invalid EDF file '{filepath}': {edf_error}")
+                    };
+                    AppError::UnsupportedInput(message)
+                })?;
 
-            let config = load_config_with_options(deps.raster, options)?;
-            setup_imagestore(&config)?;
-            run_yaml_command(filepath, container_cmd, &config, deps, options)
+            let config = load_config_with_overrides(deps.raster, options, None)?;
+            run_yaml_command(&manifest, container_cmd, &config, deps, options)
         }
     }
 }
@@ -900,24 +1145,13 @@ fn run_edf_command(
     deps: &AppDeps<'_>,
     options: &ExecOptions,
 ) -> Result<AppOutput, AppError> {
-    let run_id = Uuid::new_v4();
     let user = deps.user.current_user()?;
-    let plx_ctx = build_parallax_seed_ctx(config);
+    let (run_ctx, roots_base, run_id) = build_run_ctx(config, &user)?;
+    let image_digest = ensure_run_image(&edf.image, &roots_base, config, deps, options)
+        .map_err(|error| cleanup_preparation_error(error, &roots_base, &run_ctx, deps.runtime))?;
     let mut output = AppOutput::success("");
-
-    let parallax_path = PathBuf::from(&config.parallax_path);
-
-    if !deps
-        .runtime
-        .parallax_exist(&parallax_path, &plx_ctx, &edf.image)?
-    {
-        merge_output(
-            &mut output,
-            pull_command(&edf.image, config, deps, options)?,
-        );
-    }
-
-    let (run_ctx, roots_base) = build_run_ctx(config, &user, &run_id)?;
+    let mut edf = edf.clone();
+    edf.image = image_digest.to_string();
 
     let container_name = format!("sarusctl-{}", &run_id.simple().to_string()[..12]);
     let c_ctx = ContainerCtx {
@@ -933,9 +1167,14 @@ fn run_edf_command(
 
     let run_result = deps
         .runtime
-        .run_from_edf(edf, &run_ctx, &c_ctx, container_cmd);
+        .run_from_edf(&edf, &run_ctx, &c_ctx, container_cmd);
     let container_cleanup_result = deps.runtime.cleanup_container(&c_ctx.name, &run_ctx);
-    let cleanup_warning = finalize_podman_cleanup(&roots_base, &container_cleanup_result);
+    let cleanup_warning = finalize_podman_cleanup(
+        &roots_base,
+        &run_ctx,
+        deps.runtime,
+        &container_cleanup_result,
+    );
 
     // Append warning to error in case of run failure
     output.return_code = match run_result {
@@ -955,45 +1194,51 @@ fn run_edf_command(
 }
 
 fn run_yaml_command(
-    filepath: &str,
+    parsed: &ParsedManifest,
     container_cmd: &[String],
     config: &Config,
     deps: &AppDeps<'_>,
     options: &ExecOptions,
 ) -> Result<AppOutput, AppError> {
+    let manifest = &parsed.document;
+    let images = extract_images_from_yaml_value(manifest)?;
+    let join_container = get_join_container_from_yaml_manifest(manifest)?;
+
     let user = deps.user.current_user()?;
-    let plx_ctx = build_parallax_seed_ctx(config);
-    let manifest = parse_yaml_value_from_file(Path::new(filepath))?;
-
-    let images = extract_images_from_yaml_value(&manifest)?;
-    let mut output = AppOutput::success("");
-
-    let parallax_path = PathBuf::from(&config.parallax_path);
-
-    for image in images {
-        if !deps
-            .runtime
-            .parallax_exist(&parallax_path, &plx_ctx, &image)?
-        {
-            merge_output(&mut output, pull_command(&image, config, deps, options)?);
-        }
-    }
-
-    let join_container = get_join_container_from_yaml_manifest(&manifest)?;
-
-    let (mut run_ctx, roots_base) = build_run_ctx(config, &user, &Uuid::new_v4())?;
+    let (mut run_ctx, roots_base, _) = build_run_ctx(config, &user)?;
     // Podman kube play doesn't seem to honor all settings from a module
     // so to avoid confusion we disable the module for the time being.
     // The settings from the module have to be specified in the k8s yaml, if desired
     run_ctx.module = None;
 
-    let play_result = deps.runtime.kube_play(filepath, &run_ctx);
+    let mut output = AppOutput::success("");
+    let mut resolved_images = BTreeMap::new();
+    for image in images {
+        let resolved =
+            ensure_run_image(&image, &roots_base, config, deps, options).map_err(|error| {
+                cleanup_preparation_error(error, &roots_base, &run_ctx, deps.runtime)
+            })?;
+        resolved_images.insert(image, resolved.to_string());
+    }
+
+    // In order to use the resolved image selectors when running, we need to provide them in the k8s manifest.
+    // To avoid modifying the original file, create an amended runtime-only file in the run-specific
+    // directory which will host the podman rootdirs
+    let prepared = parsed
+        .render_images(&resolved_images)
+        .map_err(|error| cleanup_preparation_error(error, &roots_base, &run_ctx, deps.runtime))?;
+    let runtime_manifest =
+        prepare_runtime_manifest(&roots_base, &prepared, &run_ctx, deps.runtime)?;
+
+    // Reuse the runtime manifest through play and teardown
+    let play_result = deps.runtime.kube_play(&runtime_manifest, &run_ctx);
     let exec_result = play_result.as_ref().ok().map(|_| {
         deps.runtime
             .exec_interactive(&join_container, &run_ctx, container_cmd)
     });
-    let down_result = deps.runtime.kube_down(filepath, true, &run_ctx);
-    let cleanup_warning = finalize_podman_cleanup(&roots_base, &down_result);
+    let down_result = deps.runtime.kube_down(&runtime_manifest, true, &run_ctx);
+    let cleanup_warning =
+        finalize_podman_cleanup(&roots_base, &run_ctx, deps.runtime, &down_result);
 
     // Append warning to error in case of run failure
     if let Err(err) = play_result {
@@ -1025,24 +1270,46 @@ fn run_yaml_command(
     Ok(output)
 }
 
-fn merge_output(base: &mut AppOutput, extra: AppOutput) {
-    if !extra.stdout.is_empty() {
-        if !base.stdout.is_empty() {
-            base.stdout.push('\n');
-        }
-        base.stdout.push_str(&extra.stdout);
-    }
+fn prepare_runtime_manifest(
+    roots_base: &Path,
+    contents: &str,
+    ctx: &PodmanCtx,
+    runtime: &dyn ContainerRuntime,
+) -> Result<String, AppError> {
+    let path = roots_base.join("manifest.yaml");
+    let result = (|| {
+        let manifest_path = path.to_str().ok_or_else(|| {
+            AppError::Io(format!(
+                "runtime manifest path is not UTF-8: {}",
+                path.display()
+            ))
+        })?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|error| {
+                AppError::Io(format!("failed to create {}: {error}", path.display()))
+            })?;
 
-    if !extra.stderr.is_empty() {
-        if !base.stderr.is_empty() {
-            base.stderr.push('\n');
-        }
-        base.stderr.push_str(&extra.stderr);
-    }
+        file.write_all(contents.as_bytes()).map_err(|error| {
+            AppError::Io(format!(
+                "failed to write runtime YAML manifest at {}: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(manifest_path.to_owned())
+    })();
 
-    if extra.return_code != 0 {
-        base.return_code = extra.return_code;
-    }
+    // The runtime manifest was created in the run-specific base dir for Podman rootdirs,
+    // so in case of an error we invoke the related functions to cleanup, even if Podman hasn't run yet
+    result.map_err(
+        |error| match cleanup_podman_rootdirs(roots_base, ctx, runtime) {
+            Some(warning) => combine_error_with_warning(error, warning),
+            None => error,
+        },
+    )
 }
 
 fn print_progress_message(message: &str) {
@@ -1060,93 +1327,30 @@ fn combine_error_with_warning(err: AppError, warning: String) -> AppError {
     AppError::Runtime(format!("{err}\n{warning}"))
 }
 
+fn cleanup_preparation_error(
+    error: AppError,
+    roots_base: &Path,
+    ctx: &PodmanCtx,
+    runtime: &dyn ContainerRuntime,
+) -> AppError {
+    match cleanup_podman_rootdirs(roots_base, ctx, runtime) {
+        Some(warning) => combine_error_with_warning(error, warning),
+        None => error,
+    }
+}
+
 fn finalize_podman_cleanup(
     roots_base: &Path,
+    ctx: &PodmanCtx,
+    runtime: &dyn ContainerRuntime,
     podman_cleanup_result: &Result<(), AppError>,
 ) -> Option<String> {
     match podman_cleanup_result {
-        Ok(()) => cleanup_podman_rootdirs(roots_base),
+        Ok(()) => cleanup_podman_rootdirs(roots_base, ctx, runtime),
         Err(err) => Some(format!(
             "Warning: Podman rootdirs retained because workload cleanup failed: {err}"
         )),
     }
-}
-
-#[instrument(level = "debug")]
-fn setup_imagestore(config: &Config) -> Result<(), AppError> {
-    let imagestore = &config.parallax_imagestore;
-    let imagestore_pb = PathBuf::from(&imagestore);
-
-    let opt_ec =
-        hook_run(config, "parallax_imagestore_create", vec![&imagestore]).map_err(|e| {
-            AppError::Io(format!(
-                "Failed to run parallax_imagestore_create hook: {e}"
-            ))
-        })?;
-
-    match opt_ec {
-        Some(ec) => log_hook_ec(ec, "parallax_imagestore_create hook")?,
-        None => {}
-    }
-
-    if !fs::exists(&imagestore_pb).map_err(|e| {
-        AppError::Io(format!(
-            "Failed to check for existence of Parallax imagestore directory: {e}"
-        ))
-    })? {
-        fs::create_dir_all(&imagestore_pb).map_err(|e| {
-            AppError::Io(format!(
-                "Failed to create Parallax imagestore directory: {e}"
-            ))
-        })?;
-    }
-    Ok(())
-}
-
-fn log_hook_ec(ec: ExecutedCommand, prefix: &str) -> Result<(), AppError> {
-    let rc = match ec.output.status.code() {
-        Some(ok) => format!("{ok}"),
-        None => String::from("UNKNOWN"),
-    };
-
-    let mut stdout = match String::from_utf8(ec.output.stdout) {
-        Ok(ok) => ok,
-        Err(_) => String::from(""),
-    };
-    if stdout.ends_with("\n") {
-        stdout.pop();
-    };
-
-    let mut stderr = match String::from_utf8(ec.output.stderr) {
-        Ok(ok) => ok,
-        Err(_) => String::from(""),
-    };
-    if stderr.ends_with("\n") {
-        stderr.pop();
-    };
-
-    if stderr != "" {
-        let lines = stderr.split("\n");
-        for line in lines {
-            eprintln!("{}", line);
-        }
-    }
-
-    if stdout != "" {
-        let lines = stdout.split("\n");
-        for line in lines {
-            eprintln!("{}", line);
-        }
-    }
-
-    if rc != "0" {
-        if rc == "UNKNOWN" {
-            return Err(AppError::Io(format!("{prefix} exited by signal")));
-        } else {
-            return Err(AppError::Io(format!("{prefix} exit code: {rc}")));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1155,13 +1359,18 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serial_test::serial;
     use std::cell::RefCell;
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::HashMap;
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
+    use std::rc::Rc;
     use tempfile::tempdir;
 
     fn sample_config() -> Config {
         Config {
+            hpc_image_store: std::env::temp_dir()
+                .join("hpc-image-store")
+                .to_string_lossy()
+                .into_owned(),
             parallax_imagestore: std::env::temp_dir()
                 .join("sarusctl-test-parallax-store")
                 .to_string_lossy()
@@ -1175,6 +1384,14 @@ mod tests {
             podman_path: String::from("/usr/bin/podman"),
             ..Config::default()
         }
+    }
+
+    fn test_digest(image: &str) -> String {
+        format!(
+            "{}@sha256:{}",
+            hpc_image_store::ImageSelector::new(image).unwrap().name(),
+            "a".repeat(64)
+        )
     }
 
     fn sample_edf(image: &str) -> EDF {
@@ -1286,20 +1503,12 @@ mod tests {
     }
 
     struct FakeContainerRuntime {
-        calls: RefCell<Vec<String>>,
+        calls: Rc<RefCell<Vec<String>>>,
         create_run_rootdirs: bool,
         created_run_rootdirs: RefCell<Vec<PathBuf>>,
-        pull_verbose: RefCell<Vec<bool>>,
-        migrate_verbose: RefCell<Vec<bool>>,
-        rmi_verbose: RefCell<Vec<bool>>,
         run_logfiles: RefCell<Vec<Option<String>>>,
-        graphroot: Result<PathBuf, AppError>,
-        image_exists: RefCell<HashMap<String, VecDeque<bool>>>,
-        parallax_exist: RefCell<HashMap<String, VecDeque<bool>>>,
-        pull_results: RefCell<HashMap<String, Result<(), AppError>>>,
-        migrate_results: RefCell<HashMap<String, Result<(), AppError>>>,
-        rmi_results: RefCell<HashMap<String, Result<(), AppError>>>,
         run_result: Result<i32, AppError>,
+        kube_manifests: RefCell<Vec<(String, YamlOwned)>>,
         kube_play_result: Result<(), AppError>,
         kube_down_result: Result<(), AppError>,
         cleanup_container_result: Result<(), AppError>,
@@ -1308,20 +1517,12 @@ mod tests {
     impl FakeContainerRuntime {
         fn new() -> Self {
             Self {
-                calls: RefCell::new(Vec::new()),
+                calls: Rc::default(),
                 create_run_rootdirs: false,
                 created_run_rootdirs: RefCell::new(Vec::new()),
-                pull_verbose: RefCell::new(Vec::new()),
-                migrate_verbose: RefCell::new(Vec::new()),
-                rmi_verbose: RefCell::new(Vec::new()),
                 run_logfiles: RefCell::new(Vec::new()),
-                graphroot: Ok(PathBuf::from("/graphroot")),
-                image_exists: RefCell::new(HashMap::new()),
-                pull_results: RefCell::new(HashMap::new()),
-                migrate_results: RefCell::new(HashMap::new()),
-                rmi_results: RefCell::new(HashMap::new()),
-                parallax_exist: RefCell::new(HashMap::new()),
                 run_result: Ok(0),
+                kube_manifests: RefCell::new(Vec::new()),
                 kube_play_result: Ok(()),
                 kube_down_result: Ok(()),
                 cleanup_container_result: Ok(()),
@@ -1354,32 +1555,8 @@ mod tests {
             self.created_run_rootdirs.borrow().clone()
         }
 
-        fn push_image_exists(&self, image: &str, values: Vec<bool>) {
-            self.image_exists
-                .borrow_mut()
-                .insert(image.to_string(), VecDeque::from(values));
-        }
-
-        fn push_parallax_exist(&self, image: &str, values: Vec<bool>) {
-            self.parallax_exist
-                .borrow_mut()
-                .insert(image.to_string(), VecDeque::from(values));
-        }
-
         fn calls(&self) -> Vec<String> {
             self.calls.borrow().clone()
-        }
-
-        fn pull_verbose(&self) -> Vec<bool> {
-            self.pull_verbose.borrow().clone()
-        }
-
-        fn migrate_verbose(&self) -> Vec<bool> {
-            self.migrate_verbose.borrow().clone()
-        }
-
-        fn rmi_verbose(&self) -> Vec<bool> {
-            self.rmi_verbose.borrow().clone()
         }
 
         fn run_logfiles(&self) -> Vec<Option<String>> {
@@ -1387,81 +1564,17 @@ mod tests {
         }
     }
 
+    fn parse_yaml_value_from_file(filepath: &Path) -> Result<YamlOwned, AppError> {
+        let contents = fs::read_to_string(filepath)
+            .map_err(|e| AppError::Io(format!("failed to read {}: {e}", filepath.display())))?;
+        parse_yaml_value_from_str(&contents)
+    }
+
+    fn parse_yaml_value_from_str(contents: &str) -> Result<YamlOwned, AppError> {
+        ParsedManifest::parse(contents.to_owned()).map(|manifest| manifest.document)
+    }
+
     impl ContainerRuntime for FakeContainerRuntime {
-        fn default_graphroot(&self, _ctx: &PodmanCtx) -> Result<PathBuf, AppError> {
-            self.calls
-                .borrow_mut()
-                .push(String::from("default_graphroot"));
-            self.graphroot.clone()
-        }
-
-        fn images(&self, _ctx: &PodmanCtx) -> Result<(), AppError> {
-            self.calls.borrow_mut().push(String::from("images"));
-            Ok(())
-        }
-
-        fn pull(&self, image: &str, _ctx: &PodmanCtx, verbose: bool) -> Result<(), AppError> {
-            self.calls.borrow_mut().push(format!("pull:{image}"));
-            self.pull_verbose.borrow_mut().push(verbose);
-            self.pull_results
-                .borrow_mut()
-                .remove(image)
-                .unwrap_or(Ok(()))
-        }
-
-        fn image_exists(&self, image: &str, _ctx: &PodmanCtx) -> Result<bool, AppError> {
-            self.calls
-                .borrow_mut()
-                .push(format!("image_exists:{image}"));
-            let mut states = self.image_exists.borrow_mut();
-            let queue = states.entry(image.to_string()).or_default();
-            Ok(queue.pop_front().unwrap_or(false))
-        }
-
-        fn parallax_exist(
-            &self,
-            _parallax_path: &Path,
-            _ctx: &PodmanCtx,
-            image: &str,
-        ) -> Result<bool, AppError> {
-            self.calls
-                .borrow_mut()
-                .push(format!("parallax_exist:{image}"));
-            let mut states = self.parallax_exist.borrow_mut();
-            let queue = states.entry(image.to_string()).or_default();
-            Ok(queue.pop_front().unwrap_or(false))
-        }
-
-        fn parallax_migrate(
-            &self,
-            _parallax_path: &Path,
-            _ctx: &PodmanCtx,
-            image: &str,
-            verbose: bool,
-        ) -> Result<(), AppError> {
-            self.calls.borrow_mut().push(format!("migrate:{image}"));
-            self.migrate_verbose.borrow_mut().push(verbose);
-            self.migrate_results
-                .borrow_mut()
-                .remove(image)
-                .unwrap_or(Ok(()))
-        }
-
-        fn parallax_rmi(
-            &self,
-            _parallax_path: &Path,
-            _ctx: &PodmanCtx,
-            image: &str,
-            verbose: bool,
-        ) -> Result<(), AppError> {
-            self.calls.borrow_mut().push(format!("rmi:{image}"));
-            self.rmi_verbose.borrow_mut().push(verbose);
-            self.rmi_results
-                .borrow_mut()
-                .remove(image)
-                .unwrap_or(Ok(()))
-        }
-
         fn run_from_edf(
             &self,
             edf: &EDF,
@@ -1496,6 +1609,10 @@ mod tests {
         }
 
         fn kube_play(&self, filepath: &str, run_ctx: &PodmanCtx) -> Result<(), AppError> {
+            self.kube_manifests.borrow_mut().push((
+                filepath.to_owned(),
+                parse_yaml_value_from_file(Path::new(filepath)).unwrap(),
+            ));
             self.create_and_record_run_rootdirs(run_ctx);
             self.calls
                 .borrow_mut()
@@ -1509,6 +1626,10 @@ mod tests {
             force: bool,
             _run_ctx: &PodmanCtx,
         ) -> Result<(), AppError> {
+            self.kube_manifests.borrow_mut().push((
+                filepath.to_owned(),
+                parse_yaml_value_from_file(Path::new(filepath)).unwrap(),
+            ));
             self.calls
                 .borrow_mut()
                 .push(format!("kube_down:{filepath}?force={force}"));
@@ -1525,6 +1646,25 @@ mod tests {
                 .push(String::from("cleanup_container"));
             self.cleanup_container_result.clone()
         }
+
+        fn podman_unshare(&self, args: &[&OsStr], ctx: &PodmanCtx) -> Result<Output, AppError> {
+            use std::os::unix::process::ExitStatusExt;
+            let graphroot = ctx.graphroot.as_ref().unwrap();
+            let runroot = ctx.runroot.as_ref().unwrap();
+            assert_eq!(args[args.len() - 2], graphroot.as_os_str());
+            assert_eq!(args[args.len() - 1], runroot.as_os_str());
+            for path in [graphroot, runroot] {
+                if path.exists() {
+                    fs::remove_dir_all(path)
+                        .map_err(|error| AppError::Runtime(error.to_string()))?;
+                }
+            }
+            Ok(Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
     }
 
     fn mock_deps<'a>(
@@ -1536,6 +1676,7 @@ mod tests {
             raster,
             runtime,
             user,
+            image_service: &RealImageServiceOps,
         }
     }
 
@@ -1548,7 +1689,7 @@ mod tests {
             ..ExecOptions::default()
         };
 
-        let config = load_config_with_options(&raster, &options).unwrap();
+        let config = load_config_with_overrides(&raster, &options, None).unwrap();
 
         assert_eq!(config.parallax_imagestore, override_path);
     }
@@ -1601,6 +1742,45 @@ spec:
         let manifest = parse_yaml_value_from_str(yaml).unwrap();
         let images = extract_images_from_yaml_value(&manifest).unwrap();
         assert_eq!(images, vec![String::from("alpine:3.22")]);
+    }
+
+    #[test]
+    fn yaml_inspection_preserves_string_types_and_aliases() {
+        let manifest = parse_yaml_value_from_str(
+            "reference: &image alpine:3.22\nimages:\n  - {image: *image}\n  - {image: null}\n  - {image: true}\n  - {image: 123}\n  - {image: '123'}\n",
+        ).unwrap();
+        assert_eq!(
+            extract_images_from_yaml_value(&manifest).unwrap(),
+            vec!["123", "alpine:3.22"]
+        );
+    }
+
+    #[test]
+    fn yaml_join_label_requires_a_string_and_accepts_explicit_string_tags() {
+        for label in ["true", "'true'", "!!str true"] {
+            let manifest = parse_yaml_value_from_str(&format!(
+                "metadata: {{name: training-pod}}\nspec:\n  containers:\n    - name: app\n    - name: sidecar\n      labels:\n        run.sarus.join: {label}\n",
+            )).unwrap();
+            if label == "true" {
+                assert!(extract_join_container_from_yaml_value(&manifest).is_err());
+            } else {
+                assert_eq!(
+                    get_join_container_from_yaml_manifest(&manifest).unwrap(),
+                    "training-pod-sidecar"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn yaml_field_lookups_unwrap_custom_tags() {
+        let manifest = parse_yaml_value_from_str(
+            "podName: &pod !name training-pod\nmetadata: !metadata {name: *pod}\nspec: !spec\n  containers: !containers\n    - !container\n      name: !name app\n      labels: !labels\n        run.sarus.join: !label 'true'\n",
+        ).unwrap();
+        assert_eq!(
+            get_join_container_from_yaml_manifest(&manifest).unwrap(),
+            "training-pod-app"
+        );
     }
 
     #[test]
@@ -1802,29 +1982,14 @@ spec:
     #[test]
     fn build_context_helpers_match_expected_fields() {
         let config = sample_config();
-        let run_id = Uuid::parse_str("a1a2a3a4b1b2c1c2d1d2d3d4d5d6d7d8").unwrap();
         let user = CurrentUser {
             uid: 1234,
             gid: 4321,
         };
-        let parallax_imagestore = std::env::temp_dir().join("sarusctl-test-parallax-store");
+        let ctx = build_native_ctx(&config);
+        assert_eq!(ctx.podman_path, PathBuf::from("/usr/bin/podman"));
 
-        let pull = build_pull_ctx(&config);
-        assert_eq!(pull.podman_path, PathBuf::from("/usr/bin/podman"));
-
-        let seed = build_parallax_seed_ctx(&config);
-        assert_eq!(seed.podman_path, PathBuf::from("/usr/bin/podman"));
-        assert_eq!(seed.ro_store, Some(parallax_imagestore.clone()));
-        assert_eq!(
-            seed.mksquashfs_path,
-            Some(PathBuf::from(&config.mksquashfs_path))
-        );
-
-        let ro = build_readonly_ctx(&config);
-        assert_eq!(ro.podman_path, PathBuf::from("/usr/bin/podman"));
-        assert_eq!(ro.graphroot, Some(parallax_imagestore.clone()));
-
-        let (run, roots_base) = build_run_ctx(&config, &user, &run_id).unwrap();
+        let (run, roots_base, run_id) = build_run_ctx(&config, &user).unwrap();
         assert_eq!(run.podman_path, PathBuf::from("/usr/bin/podman"));
         assert_eq!(run.module, Some(String::from("hpc")));
         assert_eq!(run.graphroot, Some(roots_base.join("graphroot")));
@@ -1834,14 +1999,16 @@ spec:
                 .file_name()
                 .unwrap()
                 .to_string_lossy()
-                .starts_with("sarusctl-1234-a1a2a3a4b1b2")
+                .starts_with(&format!(
+                    "sarusctl-1234-{}",
+                    &run_id.simple().to_string()[..12]
+                ))
         );
         assert_eq!(
             fs::metadata(&roots_base).unwrap().permissions().mode() & 0o777,
             0o700
         );
         fs::remove_dir_all(roots_base).unwrap();
-        assert_eq!(seed.ro_store, Some(parallax_imagestore));
         let env = run.podman_env.expect("missing env");
         assert_eq!(env.get(OsStr::new("PARALLAX_MP_UID")).unwrap(), "1234");
         assert_eq!(env.get(OsStr::new("PARALLAX_MP_GID")).unwrap(), "4321");
@@ -1866,10 +2033,8 @@ spec:
             uid: 1234,
             gid: 4321,
         };
-        let first_id = Uuid::new_v4();
-        let second_id = Uuid::new_v4();
-        let (first, first_base) = build_run_ctx(&config, &user, &first_id).unwrap();
-        let (second, second_base) = build_run_ctx(&config, &user, &second_id).unwrap();
+        let (first, first_base, _) = build_run_ctx(&config, &user).unwrap();
+        let (second, second_base, _) = build_run_ctx(&config, &user).unwrap();
 
         match previous {
             Some(value) => unsafe { std::env::set_var("XDG_RUNTIME_DIR", value) },
@@ -1906,7 +2071,6 @@ spec:
                 uid: 1234,
                 gid: 4321,
             },
-            &Uuid::new_v4(),
         );
 
         match previous {
@@ -1914,7 +2078,7 @@ spec:
             None => unsafe { std::env::remove_var("XDG_RUNTIME_DIR") },
         }
 
-        let (_, roots_base) = result.unwrap();
+        let (ctx, roots_base, _) = result.unwrap();
         assert!(!roots_base.starts_with(temp.path()));
         assert!(
             roots_base
@@ -1923,7 +2087,7 @@ spec:
                 .to_string_lossy()
                 .starts_with("sarusctl-1234-")
         );
-        cleanup_podman_rootdirs(&roots_base);
+        cleanup_podman_rootdirs(&roots_base, &ctx, &FakeContainerRuntime::new());
     }
 
     #[test]
@@ -1997,178 +2161,895 @@ spec:
         assert!(output.stdout.contains("\"image\": \"alpine:3.22\""));
     }
 
+    fn hpc_store_inventory(status: hpc_image_store::ListStatus) -> ListReport {
+        ListReport {
+            entries: vec![hpc_image_store::ListEntry {
+                path: PathBuf::from("refs/analysis/tool/release"),
+                local_ref: Some(hpc_image_store::LocalRef::new("analysis/tool:release").unwrap()),
+                stored_root: None,
+                metadata: None,
+                status,
+            }],
+            diagnostics: vec![],
+            complete: true,
+        }
+    }
+
+    struct CopyCall {
+        config: Config,
+        source: String,
+        destination: Option<String>,
+        from_store: PathBuf,
+        to_store: PathBuf,
+        options: CopyOptions,
+    }
+
+    struct FakeImageServiceOps {
+        list_report: Result<ListReport, AppError>,
+        calls: Rc<RefCell<Vec<String>>>,
+        paths: RefCell<Vec<PathBuf>>,
+        resolved: Option<String>,
+        provision_verbose: RefCell<Vec<bool>>,
+        remove_error: Option<AppError>,
+        failure: Option<&'static str>,
+        copy_calls: RefCell<Vec<CopyCall>>,
+        copy_result: RefCell<Option<Result<CopyReport, AppError>>>,
+    }
+
+    impl FakeImageServiceOps {
+        fn new(runtime: &FakeContainerRuntime) -> Self {
+            Self {
+                list_report: Ok(ListReport {
+                    entries: Vec::new(),
+                    diagnostics: Vec::new(),
+                    complete: true,
+                }),
+                calls: Rc::clone(&runtime.calls),
+                paths: RefCell::new(Vec::new()),
+                resolved: None,
+                provision_verbose: RefCell::new(Vec::new()),
+                remove_error: None,
+                failure: None,
+                copy_calls: RefCell::default(),
+                copy_result: RefCell::default(),
+            }
+        }
+
+        fn for_run(runtime: &FakeContainerRuntime) -> Self {
+            Self::new(runtime)
+        }
+
+        fn record(
+            &self,
+            operation: &str,
+            path: &Path,
+            image: &impl fmt::Display,
+        ) -> Result<(), AppError> {
+            self.calls
+                .borrow_mut()
+                .push(format!("hpc_{operation}:{image}"));
+            self.paths.borrow_mut().push(path.to_path_buf());
+            if self.failure == Some(operation) {
+                return Err(hpc_operation_error(operation, path, image, "test failure"));
+            }
+            Ok(())
+        }
+
+        fn provisioned_reference(&self, image: &str) -> String {
+            self.resolved.clone().unwrap_or_else(|| test_digest(image))
+        }
+    }
+
+    impl ImageServiceOps for FakeImageServiceOps {
+        fn ensure_image(
+            &self,
+            config: &Config,
+            image: &str,
+            temporary_directory: &Path,
+            verbose: bool,
+        ) -> Result<ImageSelector, AppError> {
+            hpc_image_store::ImageSelector::new(image).map_err(|error| {
+                AppError::UnsupportedInput(format!(
+                    "Error constructing selector for image {image}: {error}"
+                ))
+            })?;
+            self.provision_verbose.borrow_mut().push(verbose);
+            self.record("ensure", Path::new(&config.hpc_image_store), &image)?;
+            self.paths
+                .borrow_mut()
+                .push(temporary_directory.to_path_buf());
+            ImageSelector::new(self.provisioned_reference(image))
+                .map_err(|error| AppError::Runtime(error.to_string()))
+        }
+
+        fn pull_image(
+            &self,
+            config: &Config,
+            image: &str,
+            temporary_directory: &Path,
+            verbose: bool,
+        ) -> Result<ImageSelector, AppError> {
+            hpc_image_store::ImageSelector::new(image).map_err(|error| {
+                AppError::UnsupportedInput(format!(
+                    "Error constructing selector for image {image}: {error}"
+                ))
+            })?;
+            self.provision_verbose.borrow_mut().push(verbose);
+            self.record("refresh", Path::new(&config.hpc_image_store), &image)?;
+            self.paths
+                .borrow_mut()
+                .push(temporary_directory.to_path_buf());
+            ImageSelector::new(self.provisioned_reference(image))
+                .map_err(|error| AppError::Runtime(error.to_string()))
+        }
+
+        fn import_image(
+            &self,
+            config: &Config,
+            image: &str,
+            temporary_directory: &Path,
+            verbose: bool,
+        ) -> Result<ImageSelector, AppError> {
+            hpc_image_store::ImageSelector::new(image).map_err(|error| {
+                AppError::UnsupportedInput(format!(
+                    "Error constructing selector for image {image}: {error}"
+                ))
+            })?;
+            self.provision_verbose.borrow_mut().push(verbose);
+            self.record("import", Path::new(&config.hpc_image_store), &image)?;
+            self.paths
+                .borrow_mut()
+                .push(temporary_directory.to_path_buf());
+            ImageSelector::new(self.provisioned_reference(image))
+                .map_err(|error| AppError::Runtime(error.to_string()))
+        }
+
+        fn remove_image(&self, config: &Config, image: &str) -> Result<RemoveReport, AppError> {
+            let image = hpc_image_store::LocalRef::new(image).map_err(|error| {
+                AppError::UnsupportedInput(format!(
+                    "Invalid image argument '{image}' for rmi: {error}"
+                ))
+            })?;
+            self.record("remove", Path::new(&config.hpc_image_store), &image)?;
+            if let Some(error) = &self.remove_error {
+                return Err(error.clone());
+            }
+            Ok(RemoveReport { local_ref: image })
+        }
+
+        fn list_images(&self, config: &Config) -> Result<ListReport, AppError> {
+            self.paths
+                .borrow_mut()
+                .push(PathBuf::from(&config.hpc_image_store));
+            self.list_report.clone()
+        }
+
+        fn copy_image(
+            &self,
+            config: &Config,
+            source: &str,
+            destination: Option<&str>,
+            from_store: &Path,
+            to_store: &Path,
+            options: &CopyOptions,
+        ) -> Result<CopyReport, AppError> {
+            self.calls.borrow_mut().push("hpc_copy".into());
+            self.copy_calls.borrow_mut().push(CopyCall {
+                config: config.clone(),
+                source: source.into(),
+                destination: destination.map(str::to_owned),
+                from_store: from_store.to_path_buf(),
+                to_store: to_store.to_path_buf(),
+                options: options.clone(),
+            });
+            self.copy_result
+                .borrow_mut()
+                .take()
+                .expect("unexpected copy")
+        }
+    }
+
+    struct CopyTestUser;
+
+    impl UserContext for CopyTestUser {
+        fn current_user(&self) -> Result<CurrentUser, AppError> {
+            panic!("copy must not look up the runtime user")
+        }
+    }
+
     #[test]
-    fn images_creates_missing_imagestore_and_calls_runtime() {
-        let temp = tempdir().unwrap();
-        let imagestore = temp.path().join("imagestore");
+    fn image_copy_forwards_inputs_and_displays_the_service_report() {
+        let root = format!("sha256:{}", "a".repeat(64));
+        let ignored = format!("sha256:{}", "b".repeat(64));
+        let tagged = format!("registry.example:5000/team/tool:Release@{root}");
+        let renamed = format!("base:stable@{ignored}");
+        let local_ref = "docker.io/library/base:stable";
         let mut config = sample_config();
-        config.parallax_imagestore = imagestore.to_string_lossy().into_owned();
-
+        config.skopeo_path = "/configured/skopeo".into();
+        let default = config.hpc_image_store.clone();
         let raster = FakeRasterOps::new(config);
-        let runtime = FakeContainerRuntime::new();
-        let user = FakeUserContext {
-            user: CurrentUser { uid: 1, gid: 1 },
-        };
 
-        let output =
-            execute_command(CommandSpec::Images, &mock_deps(&raster, &runtime, &user)).unwrap();
+        for (source, destination, from, to, hpc_override, replace, ignored_digest) in [
+            (
+                "alpine",
+                None,
+                None,
+                Some("/project/./store"),
+                None,
+                false,
+                None,
+            ),
+            (
+                tagged.as_str(),
+                None,
+                Some("/project/store"),
+                None,
+                None,
+                false,
+                None,
+            ),
+            (
+                "team/tool:Release",
+                Some(renamed.as_str()),
+                Some("/from"),
+                Some("/to"),
+                None,
+                true,
+                Some(ignored.as_str()),
+            ),
+            (
+                "alpine",
+                Some("base"),
+                Some("/project/store"),
+                None,
+                Some("/override"),
+                false,
+                None,
+            ),
+        ] {
+            let runtime = FakeContainerRuntime::new();
+            let store = FakeImageServiceOps {
+                copy_result: RefCell::new(Some(Ok(CopyReport {
+                    local_ref: hpc_image_store::LocalRef::new(local_ref).unwrap(),
+                    stored_root: root.parse().unwrap(),
+                    content: hpc_image_store::ContentMetadata {
+                        config_digest: format!("sha256:{}", "c".repeat(64)).parse().unwrap(),
+                        platform: hpc_image_store::Platform {
+                            os: "linux".into(),
+                            architecture: "amd64".into(),
+                            variant: None,
+                        },
+                        created: None,
+                        size_bytes: 1,
+                    },
+                    ignored_destination_digest: ignored_digest.map(|value| value.parse().unwrap()),
+                }))),
+                ..FakeImageServiceOps::new(&runtime)
+            };
+            let deps = AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &CopyTestUser)
+            };
+            let command = CommandSpec::ImageCopy {
+                source: source.into(),
+                destination: destination.map(str::to_owned),
+                from_store: from.map(PathBuf::from),
+                to_store: to.map(PathBuf::from),
+                replace,
+            };
+            assert_eq!(command.output_format(), FormatOutput::Text);
+            let output = execute_command_with_options(
+                command,
+                &deps,
+                ExecOptions {
+                    hpc_imagestore: hpc_override.map(PathBuf::from),
+                    ..ExecOptions::default()
+                },
+            )
+            .unwrap();
 
-        assert_eq!(output.return_code, 0);
-        assert!(imagestore.exists());
-        assert_eq!(
-            runtime.calls(),
-            vec![String::from("default_graphroot"), String::from("images")]
-        );
+            let effective_default = hpc_override.unwrap_or(&default);
+            let calls = store.copy_calls.borrow();
+            assert_eq!(calls.len(), 1);
+            let call = &calls[0];
+            assert_eq!(call.config.hpc_image_store, effective_default);
+            assert_eq!(call.config.skopeo_path, "/configured/skopeo");
+            assert_eq!(call.source, source);
+            assert_eq!(call.destination.as_deref(), destination);
+            assert_eq!(
+                call.from_store.as_os_str(),
+                OsStr::new(from.unwrap_or(effective_default))
+            );
+            assert_eq!(
+                call.to_store.as_os_str(),
+                OsStr::new(to.unwrap_or(effective_default))
+            );
+            assert_eq!(call.options.replace, replace);
+            assert_eq!(call.options.notes, None);
+            assert_eq!(runtime.calls(), ["hpc_copy"]);
+            assert!(store.paths.borrow().is_empty());
+
+            assert_eq!(output.return_code, 0);
+            assert_eq!(
+                output.stdout,
+                format!(
+                    "Copied image\n  From: {}\n  To:   {}\n  As:   {local_ref}\n  Digest: {root}",
+                    from.unwrap_or(effective_default),
+                    to.unwrap_or(effective_default),
+                )
+            );
+            assert_eq!(
+                output.stderr,
+                ignored_digest.map_or_else(String::new, |digest| {
+                    format!("Warning: supplied destination digest {digest} was ignored")
+                })
+            );
+        }
     }
 
     #[test]
-    fn pull_success_runs_migrate_after_pull() {
-        let config = sample_config();
-        let raster = FakeRasterOps::new(config);
+    fn image_copy_rejects_invalid_endpoints_before_service_calls() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let raster = FakeRasterOps::new(sample_config());
         let runtime = FakeContainerRuntime::new();
-        runtime.push_image_exists("alpine:3.22", vec![true]);
-        runtime.push_parallax_exist("alpine:3.22", vec![true]);
+        let store = FakeImageServiceOps::new(&runtime);
+        let deps = AppDeps {
+            image_service: &store,
+            ..mock_deps(&raster, &runtime, &CopyTestUser)
+        };
+        let copy = |from_store, to_store| {
+            execute_command(
+                CommandSpec::ImageCopy {
+                    source: "alpine".into(),
+                    destination: None,
+                    from_store,
+                    to_store,
+                    replace: false,
+                },
+                &deps,
+            )
+            .unwrap_err()
+        };
+        assert_eq!(
+            copy(None, None),
+            AppError::UnsupportedInput("Image copy requires --from-store or --to-store".into())
+        );
+        for (path, diagnostic) in [
+            (PathBuf::new(), "value must not be empty"),
+            (PathBuf::from("relative"), "value must be an absolute path"),
+            (
+                PathBuf::from(OsStr::from_bytes(b"/store/\xff")),
+                "must be valid UTF-8",
+            ),
+        ] {
+            assert_eq!(
+                copy(Some(path.clone()), Some("/to".into())),
+                AppError::UnsupportedInput(format!("--from-store {diagnostic}"))
+            );
+            assert_eq!(
+                copy(Some("/from".into()), Some(path.clone())),
+                AppError::UnsupportedInput(format!("--to-store {diagnostic}"))
+            );
+            assert_eq!(
+                load_config_with_overrides(
+                    &raster,
+                    &ExecOptions {
+                        hpc_imagestore: Some(path),
+                        ..ExecOptions::default()
+                    },
+                    None,
+                )
+                .unwrap_err(),
+                AppError::ConfigLoad(format!("--hpc-image-store {diagnostic}"))
+            );
+        }
+        assert!(store.copy_calls.borrow().is_empty());
+        assert!(runtime.calls().is_empty());
+        assert!(store.paths.borrow().is_empty());
+    }
+
+    #[test]
+    fn real_image_copy_converts_reference_and_setup_errors() {
+        let mut config = sample_config();
+        let unsupported_digest = format!("alpine@sha512:{}", "a".repeat(128));
+        for (source, destination) in [
+            ("alpine:", None),
+            ("alpine", Some("base:")),
+            (unsupported_digest.as_str(), None),
+        ] {
+            let from = Path::new("/source-alias/./store");
+            let to = Path::new(&config.hpc_image_store);
+            let options = CopyOptions::default();
+            let underlying = ImageService::new(&config)
+                .unwrap()
+                .copy_image(source, destination, Some(from), Some(to), &options)
+                .unwrap_err();
+            let error = RealImageServiceOps
+                .copy_image(&config, source, destination, from, to, &options)
+                .unwrap_err();
+            let name = destination.unwrap_or("<source-derived name>");
+            assert_eq!(
+                error,
+                AppError::UnsupportedInput(format!(
+                    "Failed to copy image {source:?} from {} to {} as {name:?}: {underlying}",
+                    from.display(),
+                    to.display(),
+                ))
+            );
+        }
+
+        config.hpc_image_store.clear();
+        assert!(matches!(
+            RealImageServiceOps
+                .copy_image(
+                    &config,
+                    "alpine",
+                    Some("base"),
+                    Path::new("/from"),
+                    Path::new("/to"),
+                    &CopyOptions::default(),
+                ),
+            Err(AppError::Runtime(message))
+                if message.starts_with("Failed to copy image \"alpine\" from /from to /to as \"base\": ")
+                    && message.contains("store path is empty")
+        ));
+    }
+
+    #[test]
+    fn image_copy_preserves_service_failure_context() {
+        use hpc_image_store::{LocalRef, NamespaceChange};
+
+        let config = sample_config();
+        let default = config.hpc_image_store.clone();
+        let raster = FakeRasterOps::new(config);
+        let from = "/source-alias/./store";
+        let digest_only = format!("base@sha256:{}", "a".repeat(64));
+        let local_ref = LocalRef::new("docker.io/library/base:stable").unwrap();
+        let store_error = ProvisionError::Store;
+
+        for (source, destination, error, unsupported) in [
+            (
+                "alpine",
+                Some(digest_only.as_str()),
+                store_error(ImageStoreError::InvalidCopyDestination {
+                    source_selector: "docker.io/library/alpine:latest".into(),
+                    destination: format!("docker.io/library/{digest_only}"),
+                }),
+                true,
+            ),
+            (
+                "alpine",
+                None,
+                store_error(ImageStoreError::InvalidSelector {
+                    value: "docker.io/library/alpine".into(),
+                    reason: "test selector error",
+                }),
+                true,
+            ),
+            (
+                "alpine",
+                Some("base"),
+                store_error(ImageStoreError::InvalidRef {
+                    value: "docker.io/library/base".into(),
+                    reason: "test local ref error",
+                }),
+                true,
+            ),
+            (
+                "alpine",
+                None,
+                store_error(ImageStoreError::MissingStore(from.into())),
+                false,
+            ),
+            (
+                "alpine",
+                None,
+                store_error(ImageStoreError::RefMissing(
+                    LocalRef::new("docker.io/library/alpine:latest").unwrap(),
+                )),
+                false,
+            ),
+            (
+                "alpine",
+                Some("base:stable"),
+                store_error(ImageStoreError::SameCopyStore {
+                    source_store: from.into(),
+                    destination_store: default.clone().into(),
+                }),
+                false,
+            ),
+            (
+                "alpine",
+                Some("base:stable"),
+                store_error(ImageStoreError::RefExists(local_ref.clone())),
+                false,
+            ),
+            (
+                "alpine",
+                Some("base:stable"),
+                store_error(ImageStoreError::Recovery {
+                    record_path: Path::new(&default).join("pending"),
+                    reference: Some(local_ref),
+                    phase: "intent",
+                    change: Some(NamespaceChange::RefPublished),
+                    remaining: "retry recovery",
+                    source: Box::new(ImageStoreError::Durability {
+                        change: NamespaceChange::RefPublished,
+                        path: Path::new(&default).join("refs/base"),
+                        sync_path: Path::new(&default).join("refs"),
+                        source: io::Error::other("test sync failure"),
+                    }),
+                }),
+                false,
+            ),
+        ] {
+            let name = destination.unwrap_or("<source-derived name>");
+            let message = format!(
+                "Failed to copy image {source:?} from {from} to {default} as {name:?}: {error}"
+            );
+            let expected = if unsupported {
+                AppError::UnsupportedInput(message)
+            } else {
+                AppError::Runtime(message)
+            };
+            let mapped = image_copy_error(
+                source,
+                destination,
+                Path::new(from),
+                Path::new(&default),
+                error,
+            );
+            assert_eq!(mapped, expected);
+            let runtime = FakeContainerRuntime::new();
+            let store = FakeImageServiceOps {
+                copy_result: RefCell::new(Some(Err(mapped))),
+                ..FakeImageServiceOps::new(&runtime)
+            };
+            let deps = AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &CopyTestUser)
+            };
+            let error = execute_command(
+                CommandSpec::ImageCopy {
+                    source: source.into(),
+                    destination: destination.map(str::to_owned),
+                    from_store: Some(from.into()),
+                    to_store: None,
+                    replace: false,
+                },
+                &deps,
+            )
+            .unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(store.copy_calls.borrow().len(), 1);
+            assert_eq!(runtime.calls(), ["hpc_copy"]);
+            assert!(store.paths.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn config_rejects_empty_hpc_override() {
+        let options = ExecOptions {
+            hpc_imagestore: Some(PathBuf::new()),
+            ..ExecOptions::default()
+        };
+        assert!(matches!(
+            load_config_with_overrides(&FakeRasterOps::new(sample_config()), &options, None),
+            Err(AppError::ConfigLoad(_))
+        ));
+    }
+
+    #[test]
+    fn images_shows_full_stored_digest_only_when_requested() {
+        let raster = FakeRasterOps::new(sample_config());
+        let runtime = FakeContainerRuntime::new();
+        let user = FakeUserContext {
+            user: CurrentUser { uid: 1, gid: 1 },
+        };
+        let digest = format!("sha256:{}", "abcdef0123456789".repeat(4));
+        let mut report = hpc_store_inventory(hpc_image_store::ListStatus::Unverified);
+        report.entries[0].stored_root = Some(digest.parse().unwrap());
+        let store = FakeImageServiceOps {
+            list_report: Ok(report),
+            ..FakeImageServiceOps::new(&runtime)
+        };
+        let deps = AppDeps {
+            image_service: &store,
+            ..mock_deps(&raster, &runtime, &user)
+        };
+        for digests in [false, true] {
+            let output = execute_command(CommandSpec::Images { digests }, &deps).unwrap();
+            assert_eq!(output.return_code, 0);
+            assert!(output.stderr.is_empty());
+            assert!(output.stdout.contains("analysis/tool"));
+            assert!(output.stdout.contains("release"));
+            assert_eq!(output.stdout.contains("DIGEST"), digests);
+            assert_eq!(output.stdout.contains(&digest), digests);
+            assert!(runtime.calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn images_configuration_failure_prevents_both_listings() {
+        let mut raster = FakeRasterOps::new(sample_config());
+        raster.config = Err(AppError::ConfigLoad(String::from("bad configuration")));
+        let runtime = FakeContainerRuntime::new();
+        let user = FakeUserContext {
+            user: CurrentUser { uid: 1, gid: 1 },
+        };
+        let store = FakeImageServiceOps {
+            list_report: Ok(hpc_store_inventory(hpc_image_store::ListStatus::Unverified)),
+            ..FakeImageServiceOps::new(&runtime)
+        };
+        let deps = AppDeps {
+            image_service: &store,
+            ..mock_deps(&raster, &runtime, &user)
+        };
+        assert!(execute_command(CommandSpec::Images { digests: false }, &deps).is_err());
+        assert!(runtime.calls().is_empty());
+        assert!(store.paths.borrow().is_empty());
+    }
+
+    #[test]
+    fn pull_delegates_refresh_with_the_selected_configuration() {
+        for override_path in [false, true] {
+            let temp = tempdir().unwrap();
+            let mut config = sample_config();
+            config.hpc_image_store = temp
+                .path()
+                .join("hpc-image-store")
+                .to_string_lossy()
+                .into_owned();
+            let raster = FakeRasterOps::new(config);
+            let runtime = FakeContainerRuntime::new();
+            let store = FakeImageServiceOps::new(&runtime);
+            let user = FakeUserContext {
+                user: CurrentUser { uid: 1, gid: 1 },
+            };
+            let selected = temp.path().join("selected");
+            let output = execute_command_with_options(
+                CommandSpec::Pull {
+                    image: "registry.example/alpine:3.22".into(),
+                },
+                &AppDeps {
+                    image_service: &store,
+                    ..mock_deps(&raster, &runtime, &user)
+                },
+                ExecOptions {
+                    hpc_imagestore: override_path.then(|| selected.clone()),
+                    ..ExecOptions::default()
+                },
+            )
+            .unwrap();
+
+            assert_eq!(output, AppOutput::success(""));
+            assert_eq!(
+                runtime.calls(),
+                vec!["hpc_refresh:registry.example/alpine:3.22"]
+            );
+            let paths = store.paths.borrow();
+            assert_eq!(
+                paths[0],
+                if override_path {
+                    selected
+                } else {
+                    temp.path().join("hpc-image-store")
+                }
+            );
+            assert!(
+                paths[1]
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("sarusctl-1-")
+            );
+            assert_eq!(*store.provision_verbose.borrow(), vec![false]);
+        }
+    }
+
+    #[test]
+    fn podman_pull_delegates_import_without_the_transport_prefix() {
+        let raster = FakeRasterOps::new(sample_config());
+        let runtime = FakeContainerRuntime::new();
+        let store = FakeImageServiceOps::new(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
 
-        let output = execute_command(
+        let output = execute_command_with_options(
             CommandSpec::Pull {
-                image: String::from("alpine:3.22"),
+                image: "podman:registry.example/alpine:3.22".into(),
             },
-            &mock_deps(&raster, &runtime, &user),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &user)
+            },
+            ExecOptions {
+                verbose: true,
+                ..ExecOptions::default()
+            },
         )
         .unwrap();
 
         assert_eq!(output, AppOutput::success(""));
-        assert_eq!(runtime.pull_verbose(), vec![false]);
-        assert_eq!(runtime.migrate_verbose(), vec![false]);
         assert_eq!(
             runtime.calls(),
-            vec![
-                String::from("pull:alpine:3.22"),
-                String::from("image_exists:alpine:3.22"),
-                String::from("default_graphroot"),
-                String::from("migrate:alpine:3.22"),
-                String::from("parallax_exist:alpine:3.22")
-            ]
+            vec!["hpc_import:registry.example/alpine:3.22"]
         );
+        assert_eq!(*store.provision_verbose.borrow(), vec![true]);
     }
 
     #[test]
-    fn migrate_success_runs_migration_steps() {
-        let config = sample_config();
-        let raster = FakeRasterOps::new(config);
+    fn pull_source_selects_transport_and_normalizes_payload() {
+        let digest = format!("localhost/tool@sha256:{}", "a".repeat(64));
+        for (image, canonical) in [
+            ("alpine", "docker.io/library/alpine:latest"),
+            ("alpine:3.22", "docker.io/library/alpine:3.22"),
+            ("oci:latest", "docker.io/library/oci:latest"),
+            (
+                "registry.example:5000/tool:release",
+                "registry.example:5000/tool:release",
+            ),
+            (digest.as_str(), digest.as_str()),
+        ] {
+            let selector = ImageSelector::new(canonical).unwrap();
+            assert_eq!(
+                PullSource::parse(image).unwrap(),
+                PullSource::Registry(selector.clone())
+            );
+            assert_eq!(
+                PullSource::parse(&format!("podman:{image}")).unwrap(),
+                PullSource::Podman(selector)
+            );
+        }
+    }
+
+    #[test]
+    fn pull_returns_refresh_failure_without_reimplementing_its_stages() {
+        let raster = FakeRasterOps::new(sample_config());
         let runtime = FakeContainerRuntime::new();
-        runtime.push_parallax_exist("alpine:3.22", vec![true]);
+        let store = FakeImageServiceOps {
+            failure: Some("refresh"),
+            ..FakeImageServiceOps::new(&runtime)
+        };
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
 
-        let output = execute_command(
-            CommandSpec::Migrate {
-                image: String::from("alpine:3.22"),
+        let error = execute_command(
+            CommandSpec::Pull {
+                image: "alpine:3.22".into(),
             },
-            &mock_deps(&raster, &runtime, &user),
-        )
-        .unwrap();
-
-        assert_eq!(output, AppOutput::success(""));
-        assert_eq!(runtime.migrate_verbose(), vec![false]);
-        assert_eq!(
-            runtime.calls(),
-            vec![
-                String::from("default_graphroot"),
-                String::from("migrate:alpine:3.22"),
-                String::from("parallax_exist:alpine:3.22")
-            ]
-        );
-    }
-
-    #[test]
-    fn migrate_failure_is_returned_as_runtime_error() {
-        let config = sample_config();
-        let raster = FakeRasterOps::new(config);
-        let runtime = FakeContainerRuntime::new();
-        runtime.migrate_results.borrow_mut().insert(
-            String::from("alpine:3.22"),
-            Err(AppError::Runtime(String::from("boom"))),
-        );
-        let user = FakeUserContext {
-            user: CurrentUser { uid: 1, gid: 1 },
-        };
-
-        let err = execute_command(
-            CommandSpec::Migrate {
-                image: String::from("alpine:3.22"),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &user)
             },
-            &mock_deps(&raster, &runtime, &user),
         )
         .unwrap_err();
 
-        assert_eq!(err, AppError::Runtime(String::from("boom")));
-    }
-
-    #[test]
-    fn rmi_success_runs_removal_steps() {
-        let config = sample_config();
-        let raster = FakeRasterOps::new(config);
-        let runtime = FakeContainerRuntime::new();
-        let user = FakeUserContext {
-            user: CurrentUser { uid: 1, gid: 1 },
-        };
-
-        let output = execute_command(
-            CommandSpec::Rmi {
-                image: String::from("alpine:3.22"),
-            },
-            &mock_deps(&raster, &runtime, &user),
-        )
-        .unwrap();
-
-        assert_eq!(output, AppOutput::success(""));
-        assert_eq!(runtime.rmi_verbose(), vec![false]);
+        assert!(error.to_string().contains("HPC store refresh failed"));
         assert_eq!(
             runtime.calls(),
-            vec![
-                String::from("default_graphroot"),
-                String::from("rmi:alpine:3.22")
-            ]
+            vec!["hpc_refresh:docker.io/library/alpine:3.22"]
         );
     }
 
     #[test]
-    fn rmi_failure_is_returned_as_runtime_error() {
-        let config = sample_config();
-        let raster = FakeRasterOps::new(config);
+    fn rmi_delegates_removal_with_the_effective_configuration() {
+        let cwd = std::env::current_dir().unwrap();
+        let cases = [
+            (
+                ExecOptions::default(),
+                std::env::temp_dir().join("hpc-image-store"),
+            ),
+            (
+                ExecOptions {
+                    parallax_imagestore: Some("relative/parallax".into()),
+                    ..ExecOptions::default()
+                },
+                std::env::temp_dir().join("hpc-image-store"),
+            ),
+            (
+                ExecOptions {
+                    parallax_imagestore: Some("other/parallax".into()),
+                    hpc_imagestore: Some(cwd.join("selected")),
+                    verbose: true,
+                },
+                cwd.join("selected"),
+            ),
+        ];
+        for (options, expected) in cases {
+            let mut config = sample_config();
+            config.hooks.parallax_imagestore_create = "/missing/hook".into();
+            let raster = FakeRasterOps::new(config);
+            let runtime = FakeContainerRuntime::new();
+            let store = FakeImageServiceOps::new(&runtime);
+            let user = FakeUserContext {
+                user: CurrentUser { uid: 1, gid: 1 },
+            };
+            let output = execute_command_with_options(
+                CommandSpec::Rmi {
+                    image: "registry.example:5000/analysis/tool:Release_1".into(),
+                },
+                &AppDeps {
+                    image_service: &store,
+                    ..mock_deps(&raster, &runtime, &user)
+                },
+                options,
+            )
+            .unwrap();
+            assert_eq!(output, AppOutput::success(""));
+            assert_eq!(
+                runtime.calls(),
+                ["hpc_remove:registry.example:5000/analysis/tool:Release_1"]
+            );
+            assert_eq!(*store.paths.borrow(), [expected]);
+        }
+    }
+
+    #[test]
+    fn rmi_rejects_invalid_store_overrides_before_delegation() {
+        let raster = FakeRasterOps::new(sample_config());
         let runtime = FakeContainerRuntime::new();
-        runtime.rmi_results.borrow_mut().insert(
-            String::from("alpine:3.22"),
-            Err(AppError::Runtime(String::from("boom"))),
-        );
+        let store = FakeImageServiceOps::new(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
-
-        let err = execute_command(
-            CommandSpec::Rmi {
-                image: String::from("alpine:3.22"),
-            },
-            &mock_deps(&raster, &runtime, &user),
-        )
-        .unwrap_err();
-
-        assert_eq!(err, AppError::Runtime(String::from("boom")));
+        let deps = AppDeps {
+            image_service: &store,
+            ..mock_deps(&raster, &runtime, &user)
+        };
+        for path in [PathBuf::new(), PathBuf::from("relative/store")] {
+            let error = execute_command_with_options(
+                CommandSpec::Rmi {
+                    image: "alpine:tag".into(),
+                },
+                &deps,
+                ExecOptions {
+                    hpc_imagestore: Some(path),
+                    ..ExecOptions::default()
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(error, AppError::ConfigLoad(_)));
+        }
+        assert!(runtime.calls().is_empty());
+        assert!(store.paths.borrow().is_empty());
     }
 
     #[test]
-    fn run_edf_skips_pull_when_image_exists() {
+    fn rmi_propagates_image_service_errors_without_retrying() {
+        let raster = FakeRasterOps::new(sample_config());
+        let runtime = FakeContainerRuntime::new();
+        let mut store = FakeImageServiceOps::new(&runtime);
+        let user = FakeUserContext {
+            user: CurrentUser { uid: 1, gid: 1 },
+        };
+        let message = "image service unavailable";
+        store.remove_error = Some(AppError::Runtime(message.into()));
+        let error = execute_command(
+            CommandSpec::Rmi {
+                image: "alpine:tag".into(),
+            },
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &user)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, AppError::Runtime(message.into()));
+        assert_eq!(runtime.calls(), ["hpc_remove:alpine:tag"]);
+    }
+
+    #[test]
+    fn run_edf_ensures_image_and_uses_immutable_result() {
         let mut raster = FakeRasterOps::new(sample_config());
         raster
             .render_results
             .insert(String::from("job.edf"), Ok(sample_edf("alpine:3.22")));
         let runtime = FakeContainerRuntime::new();
-        runtime.push_parallax_exist("alpine:3.22", vec![true]);
+        let store = FakeImageServiceOps::for_run(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -2178,7 +3059,10 @@ spec:
                 filepath: String::from("job.edf"),
                 container_cmd: vec![String::from("sh")],
             },
-            &mock_deps(&raster, &runtime, &user),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &user)
+            },
         )
         .unwrap();
 
@@ -2186,11 +3070,124 @@ spec:
         assert_eq!(
             runtime.calls(),
             vec![
-                String::from("parallax_exist:alpine:3.22"),
-                String::from("run:alpine:3.22:[\"sh\"]"),
+                String::from("hpc_ensure:alpine:3.22"),
+                format!("run:{}:[\"sh\"]", test_digest("alpine:3.22")),
                 String::from("cleanup_container")
             ]
         );
+    }
+
+    #[test]
+    fn run_edf_forwards_store_override_workspace_and_verbose() {
+        let mut raster = FakeRasterOps::new(sample_config());
+        raster
+            .render_results
+            .insert("job.edf".into(), Ok(sample_edf("alpine:3.22")));
+        let runtime = FakeContainerRuntime::new().with_run_rootdir_creation();
+        let store = FakeImageServiceOps::for_run(&runtime);
+        let resolved = test_digest("alpine:3.22");
+        let user = FakeUserContext {
+            user: unique_test_user(),
+        };
+        let options = ExecOptions {
+            hpc_imagestore: Some(PathBuf::from("/selected/hpc")),
+            parallax_imagestore: Some(
+                std::env::temp_dir()
+                    .join("sarusctl-selected-parallax")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            verbose: true,
+        };
+        let output = execute_command_with_options(
+            CommandSpec::Run {
+                filepath: "job.edf".into(),
+                container_cmd: vec!["true".into()],
+            },
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &user)
+            },
+            options,
+        )
+        .unwrap();
+        assert_eq!(output.return_code, 0);
+        assert_eq!(
+            runtime.calls(),
+            vec![
+                "hpc_ensure:alpine:3.22".to_owned(),
+                format!("run:{resolved}:[\"true\"]"),
+                "cleanup_container".to_owned(),
+            ]
+        );
+        let paths = store.paths.borrow();
+        assert_eq!(paths[0], PathBuf::from("/selected/hpc"));
+        assert_eq!(paths[1], runtime.created_run_rootdirs()[0]);
+        assert_eq!(*store.provision_verbose.borrow(), vec![true]);
+    }
+
+    #[test]
+    fn run_stops_when_ensure_fails_or_receives_invalid_input() {
+        for failure in ["ensure", "invalid_input"] {
+            let mut raster = FakeRasterOps::new(sample_config());
+            let image = if failure == "invalid_input" {
+                "invalid"
+            } else {
+                "alpine:3.22"
+            };
+            raster
+                .render_results
+                .insert("job.edf".into(), Ok(sample_edf(image)));
+            let runtime = FakeContainerRuntime::new();
+            let store = FakeImageServiceOps {
+                failure: (failure == "ensure").then_some("ensure"),
+                ..FakeImageServiceOps::for_run(&runtime)
+            };
+            let user = FakeUserContext {
+                user: unique_test_user(),
+            };
+            let result = execute_command(
+                CommandSpec::Run {
+                    filepath: "job.edf".into(),
+                    container_cmd: vec![],
+                },
+                &AppDeps {
+                    image_service: &store,
+                    ..mock_deps(&raster, &runtime, &user)
+                },
+            );
+            assert!(result.is_err(), "{failure}");
+            let calls = runtime.calls();
+            assert!(
+                !calls
+                    .iter()
+                    .any(|call| call.starts_with("run:") || call == "cleanup_container"),
+                "{failure}: {calls:?}"
+            );
+            if failure == "invalid_input" {
+                assert!(calls.is_empty());
+            } else {
+                assert_eq!(calls, vec!["hpc_ensure:alpine:3.22"]);
+            }
+        }
+    }
+
+    #[test]
+    fn run_manifest_creation_failure_cleans_runtime_directory() {
+        let temp = tempdir().unwrap();
+        let roots = temp.path().join("runtime");
+        fs::create_dir(&roots).unwrap();
+        fs::write(roots.join("manifest.yaml"), "existing file").unwrap();
+        let ctx = PodmanCtx {
+            graphroot: Some(roots.join("graphroot")),
+            runroot: Some(roots.join("runroot")),
+            ..build_native_ctx(&sample_config())
+        };
+        let error =
+            prepare_runtime_manifest(&roots, "prepared input", &ctx, &FakeContainerRuntime::new())
+                .unwrap_err();
+        assert!(error.to_string().contains("failed to create"));
+        assert!(!roots.exists());
     }
 
     #[test]
@@ -2211,7 +3208,7 @@ spec:
             .render_results
             .insert(String::from("job.edf"), Ok(edf));
         let runtime = FakeContainerRuntime::new();
-        runtime.push_parallax_exist("alpine:3.22", vec![true]);
+        let store = FakeImageServiceOps::for_run(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -2221,52 +3218,15 @@ spec:
                 filepath: String::from("job.edf"),
                 container_cmd: vec![String::from("true")],
             },
-            &mock_deps(&raster, &runtime, &user),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &user)
+            },
         )
         .unwrap();
 
         assert_eq!(output.return_code, 0);
         assert_eq!(runtime.run_logfiles(), vec![Some(logfile)]);
-    }
-
-    #[test]
-    fn run_edf_pulls_missing_image_before_run() {
-        let mut raster = FakeRasterOps::new(sample_config());
-        raster
-            .render_results
-            .insert(String::from("job.edf"), Ok(sample_edf("alpine:3.22")));
-        let runtime = FakeContainerRuntime::new();
-        runtime.push_parallax_exist("alpine:3.22", vec![false, true]);
-        runtime.push_image_exists("alpine:3.22", vec![true]);
-        let user = FakeUserContext {
-            user: CurrentUser { uid: 1, gid: 1 },
-        };
-
-        let output = execute_command(
-            CommandSpec::Run {
-                filepath: String::from("job.edf"),
-                container_cmd: vec![String::from("sh")],
-            },
-            &mock_deps(&raster, &runtime, &user),
-        )
-        .unwrap();
-
-        assert_eq!(output, AppOutput::success(""));
-        assert_eq!(runtime.pull_verbose(), vec![false]);
-        assert_eq!(runtime.migrate_verbose(), vec![false]);
-        assert_eq!(
-            runtime.calls(),
-            vec![
-                String::from("parallax_exist:alpine:3.22"),
-                String::from("pull:alpine:3.22"),
-                String::from("image_exists:alpine:3.22"),
-                String::from("default_graphroot"),
-                String::from("migrate:alpine:3.22"),
-                String::from("parallax_exist:alpine:3.22"),
-                String::from("run:alpine:3.22:[\"sh\"]"),
-                String::from("cleanup_container")
-            ]
-        );
     }
 
     fn unique_test_user() -> CurrentUser {
@@ -2293,7 +3253,7 @@ spec:
             .render_results
             .insert(String::from("job.edf"), Ok(sample_edf("alpine:3.22")));
         let runtime = FakeContainerRuntime::new().with_run_rootdir_creation();
-        runtime.push_parallax_exist("alpine:3.22", vec![true]);
+        let store = FakeImageServiceOps::for_run(&runtime);
         let user = unique_test_user();
 
         let output = execute_command(
@@ -2301,7 +3261,10 @@ spec:
                 filepath: String::from("job.edf"),
                 container_cmd: vec![String::from("sh")],
             },
-            &mock_deps(&raster, &runtime, &FakeUserContext { user: user.clone() }),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &FakeUserContext { user: user.clone() })
+            },
         )
         .unwrap();
 
@@ -2318,7 +3281,7 @@ spec:
             .render_results
             .insert(String::from("job.edf"), Ok(sample_edf("alpine:3.22")));
         let mut runtime = FakeContainerRuntime::new();
-        runtime.push_parallax_exist("alpine:3.22", vec![true]);
+        let store = FakeImageServiceOps::for_run(&runtime);
         runtime.run_result = Ok(127);
 
         let output = execute_command(
@@ -2326,13 +3289,16 @@ spec:
                 filepath: String::from("job.edf"),
                 container_cmd: vec![String::from("missing-command")],
             },
-            &mock_deps(
-                &raster,
-                &runtime,
-                &FakeUserContext {
-                    user: unique_test_user(),
-                },
-            ),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(
+                    &raster,
+                    &runtime,
+                    &FakeUserContext {
+                        user: unique_test_user(),
+                    },
+                )
+            },
         )
         .unwrap();
 
@@ -2351,7 +3317,7 @@ spec:
             .render_results
             .insert(String::from("job.edf"), Ok(sample_edf("alpine:3.22")));
         let mut runtime = FakeContainerRuntime::new().with_run_rootdir_creation();
-        runtime.push_parallax_exist("alpine:3.22", vec![true]);
+        let store = FakeImageServiceOps::for_run(&runtime);
         runtime.cleanup_container_result =
             Err(AppError::Runtime(String::from("cleanup still active")));
 
@@ -2360,13 +3326,16 @@ spec:
                 filepath: String::from("job.edf"),
                 container_cmd: vec![String::from("true")],
             },
-            &mock_deps(
-                &raster,
-                &runtime,
-                &FakeUserContext {
-                    user: unique_test_user(),
-                },
-            ),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(
+                    &raster,
+                    &runtime,
+                    &FakeUserContext {
+                        user: unique_test_user(),
+                    },
+                )
+            },
         )
         .unwrap();
 
@@ -2381,17 +3350,17 @@ spec:
     }
 
     #[test]
-    fn run_edf_fails_before_run_when_pull_fails() {
+    fn run_edf_fails_before_run_when_ensure_fails() {
         let mut raster = FakeRasterOps::new(sample_config());
         raster
             .render_results
             .insert(String::from("job.edf"), Ok(sample_edf("alpine:3.22")));
         let runtime = FakeContainerRuntime::new();
-        runtime.push_parallax_exist("alpine:3.22", vec![false]);
-        runtime.pull_results.borrow_mut().insert(
-            String::from("alpine:3.22"),
-            Err(AppError::Runtime(String::from("registry offline"))),
-        );
+        let store = FakeImageServiceOps::for_run(&runtime);
+        let store = FakeImageServiceOps {
+            failure: Some("ensure"),
+            ..store
+        };
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -2401,22 +3370,19 @@ spec:
                 filepath: String::from("job.edf"),
                 container_cmd: vec![String::from("sh")],
             },
-            &mock_deps(&raster, &runtime, &user),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &user)
+            },
         )
         .unwrap_err();
 
-        assert_eq!(err, AppError::Runtime(String::from("registry offline")));
-        assert_eq!(
-            runtime.calls(),
-            vec![
-                String::from("parallax_exist:alpine:3.22"),
-                String::from("pull:alpine:3.22")
-            ]
-        );
+        assert!(err.to_string().contains("HPC store ensure failed"));
+        assert_eq!(runtime.calls(), vec!["hpc_ensure:alpine:3.22"]);
     }
 
     #[test]
-    fn run_yaml_pulls_only_missing_images_then_kube_play() {
+    fn run_yaml_ensures_each_unique_image_then_uses_immutable_references() {
         let temp = tempdir().unwrap();
         let manifest = temp.path().join("pod.yaml");
         fs::write(
@@ -2427,6 +3393,9 @@ kind: Pod
 metadata:
   name: training-pod
 spec:
+  initContainers:
+    - name: init
+      image: alpine:3.22
   containers:
     - name: app
       image: alpine:3.22
@@ -2438,15 +3407,14 @@ spec:
         )
         .unwrap();
 
+        let original = fs::read(&manifest).unwrap();
         let mut raster = FakeRasterOps::new(sample_config());
         raster.render_results.insert(
             manifest.to_string_lossy().into_owned(),
             Err(String::from("not an edf")),
         );
         let runtime = FakeContainerRuntime::new();
-        runtime.push_parallax_exist("alpine:3.22", vec![false, true]);
-        runtime.push_image_exists("alpine:3.22", vec![true]);
-        runtime.push_parallax_exist("ubuntu:24.04", vec![true]);
+        let store = FakeImageServiceOps::for_run(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -2456,32 +3424,48 @@ spec:
                 filepath: manifest.to_string_lossy().into_owned(),
                 container_cmd: vec![],
             },
-            &mock_deps(&raster, &runtime, &user),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &user)
+            },
         )
         .unwrap();
 
         assert_eq!(output.return_code, 0);
-        assert_eq!(runtime.pull_verbose(), vec![false]);
-        assert_eq!(runtime.migrate_verbose(), vec![false]);
+        assert_eq!(fs::read(&manifest).unwrap(), original);
+        let manifests = runtime.kube_manifests.borrow();
+        assert_eq!(manifests.len(), 2);
+        assert_eq!(manifests[0], manifests[1]);
+        let prepared_manifest = &manifests[0].1;
+        assert_eq!(
+            prepared_manifest["spec"]["initContainers"][0]["image"].as_str(),
+            Some(test_digest("alpine:3.22").as_str())
+        );
+        assert_eq!(
+            prepared_manifest["spec"]["containers"][0]["image"].as_str(),
+            Some(test_digest("alpine:3.22").as_str())
+        );
+        assert_eq!(
+            prepared_manifest["spec"]["containers"][1]["image"].as_str(),
+            Some(test_digest("ubuntu:24.04").as_str())
+        );
+        assert!(!Path::new(&manifests[0].0).exists());
+        let prepared = runtime.kube_manifests.borrow()[0].0.clone();
+        assert_eq!(*store.provision_verbose.borrow(), vec![false, false]);
         assert_eq!(
             runtime.calls(),
             vec![
-                String::from("parallax_exist:alpine:3.22"),
-                String::from("pull:alpine:3.22"),
-                String::from("image_exists:alpine:3.22"),
-                String::from("default_graphroot"),
-                String::from("migrate:alpine:3.22"),
-                String::from("parallax_exist:alpine:3.22"),
-                String::from("parallax_exist:ubuntu:24.04"),
-                format!("kube_play:{}", manifest.to_string_lossy()),
+                String::from("hpc_ensure:alpine:3.22"),
+                String::from("hpc_ensure:ubuntu:24.04"),
+                format!("kube_play:{prepared}"),
                 String::from("exec_interactive:training-pod-sidecar:[]"),
-                format!("kube_down:{}?force=true", manifest.to_string_lossy()),
+                format!("kube_down:{prepared}?force=true"),
             ]
         );
     }
 
     #[test]
-    fn run_yaml_fails_before_kube_play_when_migration_fails() {
+    fn run_yaml_fails_before_kube_play_when_ensure_fails() {
         let temp = tempdir().unwrap();
         let manifest = temp.path().join("pod.yaml");
         fs::write(
@@ -2505,12 +3489,10 @@ spec:
             Err(String::from("not an edf")),
         );
         let runtime = FakeContainerRuntime::new();
-        runtime.push_parallax_exist("alpine:3.22", vec![false]);
-        runtime.push_image_exists("alpine:3.22", vec![true]);
-        runtime.migrate_results.borrow_mut().insert(
-            String::from("alpine:3.22"),
-            Err(AppError::Runtime(String::from("parallax broke"))),
-        );
+        let store = FakeImageServiceOps {
+            failure: Some("ensure"),
+            ..FakeImageServiceOps::for_run(&runtime)
+        };
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -2520,21 +3502,15 @@ spec:
                 filepath: manifest.to_string_lossy().into_owned(),
                 container_cmd: vec![],
             },
-            &mock_deps(&raster, &runtime, &user),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &user)
+            },
         )
         .unwrap_err();
 
-        assert_eq!(err, AppError::Runtime(String::from("parallax broke")));
-        assert_eq!(
-            runtime.calls(),
-            vec![
-                String::from("parallax_exist:alpine:3.22"),
-                String::from("pull:alpine:3.22"),
-                String::from("image_exists:alpine:3.22"),
-                String::from("default_graphroot"),
-                String::from("migrate:alpine:3.22"),
-            ]
-        );
+        assert!(err.to_string().contains("HPC store ensure failed"));
+        assert_eq!(runtime.calls(), vec!["hpc_ensure:alpine:3.22"]);
     }
 
     #[test]
@@ -2562,7 +3538,7 @@ spec:
             Err(String::from("not an edf")),
         );
         let runtime = FakeContainerRuntime::new().with_run_rootdir_creation();
-        runtime.push_parallax_exist("alpine:3.22", vec![true]);
+        let store = FakeImageServiceOps::for_run(&runtime);
         let user = unique_test_user();
 
         let output = execute_command(
@@ -2570,7 +3546,10 @@ spec:
                 filepath: manifest.to_string_lossy().into_owned(),
                 container_cmd: vec![],
             },
-            &mock_deps(&raster, &runtime, &FakeUserContext { user: user.clone() }),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &FakeUserContext { user: user.clone() })
+            },
         )
         .unwrap();
 
@@ -2605,7 +3584,7 @@ spec:
             Err(String::from("not an edf")),
         );
         let mut runtime = FakeContainerRuntime::new().with_run_rootdir_creation();
-        runtime.push_parallax_exist("alpine:3.22", vec![true]);
+        let store = FakeImageServiceOps::for_run(&runtime);
         runtime.kube_down_result = Err(AppError::Runtime(String::from("pod still active")));
 
         let err = execute_command(
@@ -2613,13 +3592,16 @@ spec:
                 filepath: manifest.to_string_lossy().into_owned(),
                 container_cmd: vec![],
             },
-            &mock_deps(
-                &raster,
-                &runtime,
-                &FakeUserContext {
-                    user: unique_test_user(),
-                },
-            ),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(
+                    &raster,
+                    &runtime,
+                    &FakeUserContext {
+                        user: unique_test_user(),
+                    },
+                )
+            },
         )
         .unwrap_err();
 
@@ -2657,7 +3639,7 @@ spec:
             Err(String::from("not an edf")),
         );
         let mut runtime = FakeContainerRuntime::new().with_run_rootdir_creation();
-        runtime.push_parallax_exist("alpine:3.22", vec![true]);
+        let store = FakeImageServiceOps::for_run(&runtime);
         runtime.kube_play_result = Err(AppError::Runtime(String::from("play failed")));
 
         let err = execute_command(
@@ -2665,13 +3647,16 @@ spec:
                 filepath: manifest.to_string_lossy().into_owned(),
                 container_cmd: vec![],
             },
-            &mock_deps(
-                &raster,
-                &runtime,
-                &FakeUserContext {
-                    user: unique_test_user(),
-                },
-            ),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(
+                    &raster,
+                    &runtime,
+                    &FakeUserContext {
+                        user: unique_test_user(),
+                    },
+                )
+            },
         )
         .unwrap_err();
 
@@ -2720,8 +3705,7 @@ spec:
             Err(String::from("not an edf")),
         );
         let runtime = FakeContainerRuntime::new();
-        runtime.push_parallax_exist("alpine:3.22", vec![true]);
-        runtime.push_parallax_exist("ubuntu:24.04", vec![true]);
+        let store = FakeImageServiceOps::for_run(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -2731,7 +3715,10 @@ spec:
                 filepath: manifest.to_string_lossy().into_owned(),
                 container_cmd: vec![],
             },
-            &mock_deps(&raster, &runtime, &user),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &user)
+            },
         )
         .unwrap_err();
 
@@ -2741,13 +3728,7 @@ spec:
                 "YAML manifest must label exactly one container with run.sarus.join=\"true\" when spec.containers has multiple containers",
             ))
         );
-        assert_eq!(
-            runtime.calls(),
-            vec![
-                String::from("parallax_exist:alpine:3.22"),
-                String::from("parallax_exist:ubuntu:24.04"),
-            ]
-        );
+        assert!(runtime.calls().is_empty());
     }
 
     #[test]
@@ -2755,8 +3736,7 @@ spec:
         let config = sample_config();
         let raster = FakeRasterOps::new(config);
         let runtime = FakeContainerRuntime::new();
-        runtime.push_image_exists("alpine:3.22", vec![true]);
-        runtime.push_parallax_exist("alpine:3.22", vec![true]);
+        let store = FakeImageServiceOps::new(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -2765,7 +3745,10 @@ spec:
             CommandSpec::Pull {
                 image: String::from("alpine:3.22"),
             },
-            &mock_deps(&raster, &runtime, &user),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &user)
+            },
             ExecOptions {
                 verbose: true,
                 ..ExecOptions::default()
@@ -2774,44 +3757,17 @@ spec:
         .unwrap();
 
         assert_eq!(output, AppOutput::success(""));
-        assert_eq!(runtime.pull_verbose(), vec![true]);
-        assert_eq!(runtime.migrate_verbose(), vec![true]);
+        assert_eq!(*store.provision_verbose.borrow(), vec![true]);
     }
 
     #[test]
-    fn rmi_propagates_verbose_option() {
-        let config = sample_config();
-        let raster = FakeRasterOps::new(config);
-        let runtime = FakeContainerRuntime::new();
-        let user = FakeUserContext {
-            user: CurrentUser { uid: 1, gid: 1 },
-        };
-
-        let output = execute_command_with_options(
-            CommandSpec::Rmi {
-                image: String::from("alpine:3.22"),
-            },
-            &mock_deps(&raster, &runtime, &user),
-            ExecOptions {
-                verbose: true,
-                ..ExecOptions::default()
-            },
-        )
-        .unwrap();
-
-        assert_eq!(output, AppOutput::success(""));
-        assert_eq!(runtime.rmi_verbose(), vec![true]);
-    }
-
-    #[test]
-    fn run_propagates_verbose_option_to_internal_pull_and_migrate() {
+    fn run_propagates_verbose_option_to_image_provisioning() {
         let mut raster = FakeRasterOps::new(sample_config());
         raster
             .render_results
             .insert(String::from("job.edf"), Ok(sample_edf("alpine:3.22")));
         let runtime = FakeContainerRuntime::new();
-        runtime.push_parallax_exist("alpine:3.22", vec![false, true]);
-        runtime.push_image_exists("alpine:3.22", vec![true]);
+        let store = FakeImageServiceOps::for_run(&runtime);
         let user = FakeUserContext {
             user: CurrentUser { uid: 1, gid: 1 },
         };
@@ -2821,7 +3777,10 @@ spec:
                 filepath: String::from("job.edf"),
                 container_cmd: vec![String::from("sh")],
             },
-            &mock_deps(&raster, &runtime, &user),
+            &AppDeps {
+                image_service: &store,
+                ..mock_deps(&raster, &runtime, &user)
+            },
             ExecOptions {
                 verbose: true,
                 ..ExecOptions::default()
@@ -2830,41 +3789,50 @@ spec:
         .unwrap();
 
         assert_eq!(output, AppOutput::success(""));
-        assert_eq!(runtime.pull_verbose(), vec![true]);
-        assert_eq!(runtime.migrate_verbose(), vec![true]);
+        assert_eq!(*store.provision_verbose.borrow(), vec![true]);
     }
 
     #[test]
     fn run_invalid_input_returns_unsupported_input_error() {
         let temp = tempdir().unwrap();
-        let input = temp.path().join("bad.txt");
-        fs::write(&input, "foo: [bar").unwrap();
+        for extension in ["txt", "yaml", "yml"] {
+            let input = temp.path().join(format!("bad.{extension}"));
+            fs::write(&input, "foo: [bar").unwrap();
 
-        let mut raster = FakeRasterOps::new(sample_config());
-        raster.render_results.insert(
-            input.to_string_lossy().into_owned(),
-            Err(String::from("not an edf")),
-        );
-        let runtime = FakeContainerRuntime::new();
-        let user = FakeUserContext {
-            user: CurrentUser { uid: 1, gid: 1 },
-        };
+            let mut raster = FakeRasterOps::new(sample_config());
+            raster.render_results.insert(
+                input.to_string_lossy().into_owned(),
+                Err(String::from("not an edf")),
+            );
+            let runtime = FakeContainerRuntime::new();
+            let store = FakeImageServiceOps::for_run(&runtime);
+            let user = FakeUserContext {
+                user: CurrentUser { uid: 1, gid: 1 },
+            };
 
-        let err = execute_command(
-            CommandSpec::Run {
-                filepath: input.to_string_lossy().into_owned(),
-                container_cmd: vec![],
-            },
-            &mock_deps(&raster, &runtime, &user),
-        )
-        .unwrap_err();
+            let err = execute_command(
+                CommandSpec::Run {
+                    filepath: input.to_string_lossy().into_owned(),
+                    container_cmd: vec![],
+                },
+                &AppDeps {
+                    image_service: &store,
+                    ..mock_deps(&raster, &runtime, &user)
+                },
+            )
+            .unwrap_err();
 
-        assert_eq!(
-            err,
-            AppError::UnsupportedInput(format!(
-                "{} is not valid EDF nor YAML",
-                input.to_string_lossy()
-            ))
-        );
+            assert!(matches!(err, AppError::UnsupportedInput(_)));
+            let message = err.to_string();
+            // assert!(message.contains("not an edf"), "{message}");
+            if extension == "yaml" || extension == "yml" {
+                assert!(message.contains("Invalid YAML file"), "{message}");
+            } else {
+                assert_eq!(
+                    message,
+                    format!("Invalid EDF file '{}': not an edf", input.to_string_lossy())
+                );
+            }
+        }
     }
 }

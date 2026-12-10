@@ -12,6 +12,7 @@ Instead of consuming `raster` and `podman-driver` directly from git, this worksp
 ```
 .
 ├── crates/
+│   ├── hpc-image-store/   # Filesystem-based OCI image store
 │   ├── skybox/            # Slurm SPANK plugin (cdylib)
 │   ├── sarusctl/          # Test CLI and utilities
 │   ├── podman-driver/     # sarus-suite-podman-driver crate
@@ -24,6 +25,7 @@ Instead of consuming `raster` and `podman-driver` directly from git, this worksp
 
 | Crate                         | Purpose                                                           |
 | ----------------------------- | ----------------------------------------------------------------- |
+| **hpc-image-store**           | [Filesystem-based OCI image store](crates/hpc-image-store/README.md) |
 | **skybox**                    | Slurm SPANK plugin implemented in Rust, built as a shared library |
 | **sarusctl**                  | CLI for testing raster + podman integration                       |
 | **sarus-suite-podman-driver** | Library for constructing Podman invocations from EDF              |
@@ -218,6 +220,9 @@ vi cargo/skybox/src/xyz
 cargo build -p skybox
 cargo test
 ```
+
+For integration tests that execute Podman containers or transfer images with
+Skopeo, use the [Podman/Skopeo integration devcontainer configuration](.devcontainer/integration/devcontainer.json).
 
 commit to workspace
 ```bash
