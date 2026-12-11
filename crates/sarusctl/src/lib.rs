@@ -10,7 +10,7 @@ use saphyr::{ScalarOwned, YamlOwned};
 use sarus_suite_podman_driver::{self as pmd, ContainerCtx, PodmanCtx};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -85,6 +85,12 @@ pub enum CommandSpec {
     Run {
         filepath: String,
         container_cmd: Vec<String>,
+    },
+    Login {
+        args: Vec<OsString>,
+    },
+    Logout {
+        args: Vec<OsString>,
     },
 }
 
@@ -187,6 +193,8 @@ pub trait ContainerRuntime {
     fn kube_down(&self, filepath: &str, force: bool, run_ctx: &PodmanCtx) -> Result<(), AppError>;
     fn cleanup_container(&self, container_name: &str, run_ctx: &PodmanCtx) -> Result<(), AppError>;
     fn podman_unshare(&self, args: &[&OsStr], ctx: &PodmanCtx) -> Result<Output, AppError>;
+    fn login(&self, args: &[OsString], ctx: &PodmanCtx) -> Result<i32, AppError>;
+    fn logout(&self, args: &[OsString], ctx: &PodmanCtx) -> Result<i32, AppError>;
 }
 
 pub trait ImageServiceOps {
@@ -463,6 +471,20 @@ impl ContainerRuntime for RealContainerRuntime {
     fn podman_unshare(&self, args: &[&OsStr], ctx: &PodmanCtx) -> Result<Output, AppError> {
         pmd::podman_unshare(args, Some(ctx)).map_err(|error| AppError::Runtime(error.to_string()))
     }
+
+    fn login(&self, args: &[OsString], ctx: &PodmanCtx) -> Result<i32, AppError> {
+        pmd::login(args, Some(ctx))
+            .map_err(|error| AppError::Runtime(error.to_string()))?
+            .code()
+            .ok_or_else(|| AppError::Runtime(String::from("Podman login terminated by signal")))
+    }
+
+    fn logout(&self, args: &[OsString], ctx: &PodmanCtx) -> Result<i32, AppError> {
+        pmd::logout(args, Some(ctx))
+            .map_err(|error| AppError::Runtime(error.to_string()))?
+            .code()
+            .ok_or_else(|| AppError::Runtime(String::from("Podman logout terminated by signal")))
+    }
 }
 
 pub struct RealUserContext;
@@ -491,9 +513,17 @@ fn build_native_ctx(config: &Config) -> PodmanCtx {
     }
 }
 
+/// Context for authentication commands (login/logout)
+fn build_auth_ctx(config: &Config) -> PodmanCtx {
+    PodmanCtx {
+        conmon_path: None,
+        ..build_native_ctx(config)
+    }
+}
+
 /// Context for running containers. Fully custom Sarus Suite parameters (Podman module, Parallax imagestore, etc.).
 /// Uses sarusctl-specific graphroot and runroot to not tamper with default podman rootdirs
-pub fn build_run_ctx(
+fn build_run_ctx(
     config: &Config,
     user: &CurrentUser,
 ) -> Result<(PodmanCtx, PathBuf, Uuid), AppError> {
@@ -833,7 +863,9 @@ pub fn execute_command(command: CommandSpec, deps: &AppDeps<'_>) -> Result<AppOu
     execute_command_with_options(command, deps, ExecOptions::default())
 }
 
-#[instrument(level = "debug", skip(deps))]
+// Skip CommandSpec tracing to avoid printing sensitive args from login/logout
+// into log messages
+#[instrument(level = "debug", skip(command, deps))]
 pub fn execute_command_with_options(
     command: CommandSpec,
     deps: &AppDeps<'_>,
@@ -877,6 +909,24 @@ pub fn execute_command_with_options(
             filepath,
             container_cmd,
         } => run_command(&filepath, &container_cmd, deps, &options),
+        CommandSpec::Login { args } => {
+            let config = load_config_with_overrides(deps.raster, &options, None)?;
+            let ctx = build_auth_ctx(&config);
+            Ok(AppOutput {
+                return_code: deps.runtime.login(&args, &ctx)?,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+        CommandSpec::Logout { args } => {
+            let config = load_config_with_overrides(deps.raster, &options, None)?;
+            let ctx = build_auth_ctx(&config);
+            Ok(AppOutput {
+                return_code: deps.runtime.logout(&args, &ctx)?,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
     }
 }
 
@@ -1664,6 +1714,13 @@ mod tests {
                 stdout: Vec::new(),
                 stderr: Vec::new(),
             })
+        }
+        fn login(&self, _args: &[OsString], _ctx: &PodmanCtx) -> Result<i32, AppError> {
+            unreachable!("registry login is covered by the CLI test")
+        }
+
+        fn logout(&self, _args: &[OsString], _ctx: &PodmanCtx) -> Result<i32, AppError> {
+            unreachable!("registry logout is covered by the CLI test")
         }
     }
 
@@ -2979,7 +3036,10 @@ spec:
                 options,
             )
             .unwrap();
-            assert_eq!(output, AppOutput::success(""));
+            assert_eq!(
+                output,
+                AppOutput::success("Removed image registry.example:5000/analysis/tool:Release_1")
+            );
             assert_eq!(
                 runtime.calls(),
                 ["hpc_remove:registry.example:5000/analysis/tool:Release_1"]

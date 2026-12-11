@@ -5,6 +5,7 @@ use sarusctl::{
     AppDeps, CommandSpec, ExecOptions, FormatOutput, RealContainerRuntime, RealImageServiceOps,
     RealRasterOps, RealUserContext, execute_command_with_options, format_output,
 };
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use tracing::{self, Level, span};
@@ -77,6 +78,26 @@ enum Command {
         filepath: String,
         container_cmd: Vec<String>,
     },
+    /// Log in to a container registry; same syntax of 'podman login'
+    #[command(disable_help_flag = true)]
+    Login {
+        #[arg(
+            value_name = "PODMAN_ARGS",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
+    /// Log out of a container registry; same syntax of 'podman logout'
+    #[command(disable_help_flag = true)]
+    Logout {
+        #[arg(
+            value_name = "PODMAN_ARGS",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -138,12 +159,28 @@ impl From<Command> for CommandSpec {
                 filepath,
                 container_cmd,
             },
+            Command::Login { args } => CommandSpec::Login { args },
+            Command::Logout { args } => CommandSpec::Logout { args },
         }
     }
 }
 
+// Clap consumes an initial `--` before collecting the remaining arguments.
+// Restore the CLI delimiter for the login/logout commands so they can
+// forward consistently the arguments to Podman.
+fn restore_delimiter_for_auth_commands(command: &mut Command) {
+    if let Command::Login { args } | Command::Logout { args } = command
+        && std::env::args_os()
+            .nth_back(args.len())
+            .is_some_and(|arg| arg == "--")
+    {
+        args.insert(0, OsString::from("--"));
+    }
+}
+
 fn main() -> ExitCode {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    restore_delimiter_for_auth_commands(&mut args.command);
     init_tracing(args.verbose, args.profile);
     let _main_span = span!(Level::DEBUG, "main").entered();
 
@@ -168,9 +205,10 @@ fn main() -> ExitCode {
     drop(_init_span);
 
     // TODO: Evaluate if it's more elegant to return a Result
-    match execute_command_with_options(command.clone(), &deps, options) {
+    let output_format = command.output_format();
+    match execute_command_with_options(command, &deps, options) {
         Ok(output) => {
-            let formatted = format_output(command.output_format(), &output);
+            let formatted = format_output(output_format, &output);
             if !formatted.stdout.is_empty() {
                 println!("{}", formatted.stdout);
             }

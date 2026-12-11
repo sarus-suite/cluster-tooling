@@ -68,7 +68,10 @@ fn execute_captured_rendered(command: &mut Command, rendered: &str) -> Result<Ou
     Ok(output)
 }
 
-fn execute_passthrough_rendered(command: &mut Command, rendered: &str) -> Result<ExitStatus> {
+pub(crate) fn execute_passthrough_rendered(
+    command: &mut Command,
+    rendered: &str,
+) -> Result<ExitStatus> {
     // Future observability hook: record that the command is starting.
     command.status().map_err(|source| DriverError::Spawn {
         command: rendered.to_owned(),
