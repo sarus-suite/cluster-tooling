@@ -220,6 +220,26 @@ pub(crate) fn info(format: Option<&str>, podman_ctx: Option<&PodmanCtx>) -> Comm
     command
 }
 
+pub(crate) fn login<I, S>(args: I, podman_ctx: Option<&PodmanCtx>) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut command = base(podman_ctx);
+    command.arg("login").args(args);
+    command
+}
+
+pub(crate) fn logout<I, S>(args: I, podman_ctx: Option<&PodmanCtx>) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut command = base(podman_ctx);
+    command.arg("logout").args(args);
+    command
+}
+
 pub(crate) fn system_reset(podman_ctx: Option<&PodmanCtx>) -> Command {
     let mut command = base(podman_ctx);
     if let Some(ctx) = podman_ctx {

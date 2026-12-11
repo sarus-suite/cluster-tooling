@@ -144,6 +144,7 @@ fn rmi_smoke_uses_the_effective_hpc_and_parallax_configuration() {
     let selected = fixture.store("selected");
     fixture.seed(&default, "source:tag", IMAGE);
     fixture.seed(&selected, "source:tag", IMAGE);
+    let expexted_stdout = format!("Removed image {IMAGE}\n");
     fixture
         .command()
         .arg("--hpc-image-store")
@@ -151,7 +152,7 @@ fn rmi_smoke_uses_the_effective_hpc_and_parallax_configuration() {
         .args(["--parallax-imagestore", "other/parallax", "rmi", IMAGE])
         .assert()
         .success()
-        .stdout("")
+        .stdout(expexted_stdout)
         .stderr("");
     let selector = ImageSelector::new(IMAGE).unwrap();
     assert!(default.exists(&selector).unwrap());
@@ -171,9 +172,10 @@ fn rmi_smoke_uses_the_effective_hpc_and_parallax_configuration() {
 #[test]
 fn rmi_reports_invalid_input_without_store_or_tool_side_effects() {
     let fixture = Fixture::new();
+    let digest_reference = format!("registry.example/analysis/tool@sha256:{}", "a".repeat(64));
     fixture
         .command()
-        .args(["rmi", "alpine"])
+        .args(["rmi", &digest_reference])
         .assert()
         .code(1)
         .stdout("")

@@ -163,6 +163,24 @@ pub fn info(format: Option<&str>, podman_ctx: Option<&PodmanCtx>) -> Result<Outp
     execute::execute_checked(command::info(format, podman_ctx))
 }
 
+pub fn login<I, S>(args: I, podman_ctx: Option<&PodmanCtx>) -> Result<ExitStatus>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    // Use a fixed label to keep authentication arguments out of launch errors.
+    execute::execute_passthrough_rendered(&mut command::login(args, podman_ctx), "podman login")
+}
+
+pub fn logout<I, S>(args: I, podman_ctx: Option<&PodmanCtx>) -> Result<ExitStatus>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    // Use a fixed label to keep authentication arguments out of launch errors.
+    execute::execute_passthrough_rendered(&mut command::logout(args, podman_ctx), "podman logout")
+}
+
 pub fn system_reset(podman_ctx: Option<&PodmanCtx>) -> Result<()> {
     execute::execute_checked(command::system_reset(podman_ctx)).map(|_| ())
 }

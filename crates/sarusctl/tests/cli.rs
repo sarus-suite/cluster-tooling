@@ -1,6 +1,7 @@
 use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 
 fn fixture(name: &str) -> String {
@@ -289,5 +290,38 @@ fn image_copy_accepts_either_or_both_endpoints_and_dispatches_to_validation() {
             .stderr(predicate::str::contains(format!(
                 "{invalid_option} value must be an absolute path"
             )));
+    }
+}
+
+#[test]
+fn registry_auth_commands_forward_podman_args() {
+    let directory = tempdir().unwrap();
+    let config_home = directory.path().join("config");
+    let config = config_home.join("sarus-suite");
+    fs::create_dir_all(&config).unwrap();
+
+    let podman = directory.path().join("podman");
+    fs::write(&podman, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    fs::set_permissions(&podman, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        config.join("auth.conf"),
+        format!("podman_path = {podman:?}\n"),
+    )
+    .unwrap();
+
+    for args in [
+        &["login", "--username", "alice", "registry.example.com"][..],
+        &["logout", "--all"][..],
+        &["logout", "--", "--all"][..],
+        &["login", "--", "registry.example.com"][..],
+    ] {
+        Command::cargo_bin("sarusctl")
+            .unwrap()
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("XDG_CONFIG_DIRS", directory.path().join("system-config"))
+            .args(args)
+            .assert()
+            .success()
+            .stdout(format!("{}\n", args.join("\n")));
     }
 }
